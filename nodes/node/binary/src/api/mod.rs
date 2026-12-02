@@ -7,6 +7,8 @@ mod metrics;
 mod openapi;
 #[cfg(feature = "profiling")]
 mod pprof;
+#[cfg(feature = "testing-era-boundaries")]
+mod proposal_control;
 mod queries;
 mod responses;
 mod routes;

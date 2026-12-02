@@ -10,6 +10,8 @@ use futures::{Stream, StreamExt as _};
 use lb_core::header::HeaderId;
 use lb_cryptarchia_engine::Era;
 use lb_cryptarchia_sync::AdditionalBlocks;
+#[cfg(feature = "testing-era-boundaries")]
+use lb_cryptarchia_sync::observation::{self, Observation};
 use overwatch::DynError;
 use tracing::{debug, error, warn};
 
@@ -42,6 +44,7 @@ where
     pending_orphans_queue: HashMap<HeaderId, OrphanInfo>,
     /// Network interface
     network_adapter: NetAdapter,
+    kind: DownloadKind,
     /// Current state of the downloader with associated data
     state: DownloaderState<NetAdapter::Block>,
     /// Maximum number of orphans to queue
@@ -86,6 +89,8 @@ impl OrphanInfo {
 }
 
 pub struct ActiveDownload<Block> {
+    #[cfg(feature = "testing-era-boundaries")]
+    kind: DownloadKind,
     /// Original orphan information
     orphan_info: OrphanInfo,
     /// Last block ID received (used to continue fetching)
@@ -98,13 +103,24 @@ pub struct ActiveDownload<Block> {
     download_started_at: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DownloadKind {
+    InitialBlockDownload,
+    RuntimeOrphan,
+}
+
 impl<Block> ActiveDownload<Block> {
     fn new(
+        kind: DownloadKind,
         orphan_info: OrphanInfo,
         block_stream: BoxedStream<Result<(HeaderId, Block), DynError>>,
         download_started_at: Instant,
     ) -> Self {
+        #[cfg(not(feature = "testing-era-boundaries"))]
+        let _ = kind;
         Self {
+            #[cfg(feature = "testing-era-boundaries")]
+            kind,
             orphan_info,
             last_block_id: None,
             block_stream: Some(block_stream),
@@ -129,9 +145,38 @@ where
         max_pending_orphans: NonZeroUsize,
         max_rejected_cache_size: usize,
     ) -> Self {
+        Self::new_with_kind(
+            network_adapter,
+            max_pending_orphans,
+            max_rejected_cache_size,
+            DownloadKind::InitialBlockDownload,
+        )
+    }
+
+    /// Creates the long-lived downloader used after initial block download.
+    pub fn new_for_runtime_orphans(
+        network_adapter: NetAdapter,
+        max_pending_orphans: NonZeroUsize,
+        max_rejected_cache_size: usize,
+    ) -> Self {
+        Self::new_with_kind(
+            network_adapter,
+            max_pending_orphans,
+            max_rejected_cache_size,
+            DownloadKind::RuntimeOrphan,
+        )
+    }
+
+    fn new_with_kind(
+        network_adapter: NetAdapter,
+        max_pending_orphans: NonZeroUsize,
+        max_rejected_cache_size: usize,
+        kind: DownloadKind,
+    ) -> Self {
         Self {
             pending_orphans_queue: HashMap::new(),
             network_adapter,
+            kind,
             state: DownloaderState::Idle,
             max_pending_orphans,
             rejected_blocks: RejectedBlocks::new(max_rejected_cache_size),
@@ -267,10 +312,32 @@ where
         orphan_info: OrphanInfo,
         known_blocks: AdditionalBlocks,
         download_started_at: Instant,
+        kind: DownloadKind,
     ) -> Result<ActiveDownload<NetAdapter::Block>, DynError> {
         // `request_blocks_from_peers` fans out to multiple peers in parallel.
         // So, we don't do retry. A single try with multiple peers is enough.
         // It's better to drain the orphan queue quicker.
+        #[cfg(feature = "testing-era-boundaries")]
+        if observation::node_journal_is_active() {
+            match kind {
+                DownloadKind::InitialBlockDownload => {
+                    observation::emit(Observation::IbdRequestStarted {
+                        target: orphan_info.orphan_id,
+                        requester_tip: orphan_info.tip,
+                        latest_immutable: orphan_info.lib,
+                    });
+                }
+                DownloadKind::RuntimeOrphan => {
+                    observation::emit(Observation::OrphanDownloadRequestStarted {
+                        orphan_id: orphan_info.orphan_id,
+                        missing_parent: orphan_info.parent_id,
+                        requester_tip: orphan_info.tip,
+                        latest_immutable: orphan_info.lib,
+                        known_block: known_blocks.iter().next().copied(),
+                    });
+                }
+            }
+        }
         match network
             .request_blocks_from_peers(
                 orphan_info.orphan_id,
@@ -281,11 +348,26 @@ where
             .await
         {
             Ok(stream) => Ok(ActiveDownload::new(
+                kind,
                 orphan_info,
                 stream,
                 download_started_at,
             )),
             Err(err) => {
+                #[cfg(feature = "testing-era-boundaries")]
+                if observation::node_journal_is_active() {
+                    observation::emit(match kind {
+                        DownloadKind::InitialBlockDownload => Observation::IbdRequestStartFailed {
+                            target: orphan_info.orphan_id,
+                            error: err.to_string(),
+                        },
+                        DownloadKind::RuntimeOrphan => Observation::OrphanRequestStartFailed {
+                            orphan_id: orphan_info.orphan_id,
+                            missing_parent: orphan_info.parent_id,
+                            error: err.to_string(),
+                        },
+                    });
+                }
                 metrics::orphan_observe_parent_fetch_err();
                 Err(err)
             }
@@ -371,6 +453,7 @@ where
                     orphan_info,
                     known_blocks,
                     Instant::now(),
+                    self.kind,
                 );
 
                 self.state = DownloaderState::Requesting(Box::pin(request_blocks_stream_fut));
@@ -380,6 +463,41 @@ where
             }
             DownloaderState::Requesting(request) => match request.as_mut().poll(cx) {
                 Poll::Ready(Ok(download)) => {
+                    #[cfg(feature = "testing-era-boundaries")]
+                    if observation::node_journal_is_active() {
+                        match download.kind {
+                            DownloadKind::InitialBlockDownload => {
+                                observation::emit(Observation::IbdDownloaderDownloading {
+                                    target: download.orphan_info.orphan_id,
+                                });
+                            }
+                            DownloadKind::RuntimeOrphan => {
+                                observation::emit(Observation::OrphanDownloaderDownloading {
+                                    target: download.orphan_info.orphan_id,
+                                });
+                            }
+                        }
+                    }
+                    #[cfg(feature = "testing-era-boundaries")]
+                    let event_name = match download.kind {
+                        DownloadKind::InitialBlockDownload => "ibd_downloader_downloading",
+                        DownloadKind::RuntimeOrphan => "orphan_downloader_downloading",
+                    };
+                    #[cfg(feature = "testing-era-boundaries")]
+                    tracing::info!(
+                        target: LOG_TARGET,
+                        era_transition_event = event_name,
+                        timestamp_unix_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis(),
+                        timestamp_unix_ns = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos(),
+                        target_block = ?download.orphan_info.orphan_id,
+                        "era-boundary experiment observed entry into the {event_name} state"
+                    );
                     self.state = DownloaderState::Downloading(download);
 
                     cx.waker().wake_by_ref();
@@ -420,16 +538,83 @@ where
                             metrics::orphan_observe_parent_fetch_ok(
                                 download.download_started_at.elapsed(),
                             );
+                            #[cfg(feature = "testing-era-boundaries")]
+                            if download.kind == DownloadKind::RuntimeOrphan
+                                && observation::node_journal_is_active()
+                            {
+                                observation::emit(Observation::OrphanDownloadCompleted {
+                                    orphan_id: download.orphan_info.orphan_id,
+                                    blocks_received: u64::try_from(download.total_blocks_received)
+                                        .expect("block count fits u64"),
+                                });
+                            }
                             self.state = DownloaderState::Idle;
                         }
 
                         self.remove_orphan(&block_id);
+
+                        #[cfg(feature = "testing-era-boundaries")]
+                        if self.kind == DownloadKind::RuntimeOrphan
+                            && matches!(self.state, DownloaderState::Idle)
+                            && observation::node_journal_is_active()
+                        {
+                            observation::emit(Observation::OrphanDownloaderIdle {
+                                orphan_id: block_id,
+                                pending_orphans: u64::try_from(self.pending_orphans_queue.len())
+                                    .expect("orphan count fits u64"),
+                            });
+                        }
 
                         cx.waker().wake_by_ref();
                         Poll::Ready(Some(block))
                     }
                     Poll::Ready(Some(Err(e))) => {
                         error!(target: LOG_TARGET, "Error while fetching blocks: {e}");
+                        #[cfg(feature = "testing-era-boundaries")]
+                        if observation::node_journal_is_active() {
+                            match download.kind {
+                                DownloadKind::InitialBlockDownload => {
+                                    observation::emit(Observation::IbdDownloadStreamError {
+                                        target: download.orphan_info.orphan_id,
+                                        blocks_received: u64::try_from(
+                                            download.total_blocks_received,
+                                        )
+                                        .expect("block count fits u64"),
+                                    });
+                                }
+                                DownloadKind::RuntimeOrphan => {
+                                    observation::emit(Observation::OrphanDownloadStreamError {
+                                        orphan_id: download.orphan_info.orphan_id,
+                                        blocks_received: u64::try_from(
+                                            download.total_blocks_received,
+                                        )
+                                        .expect("block count fits u64"),
+                                    });
+                                }
+                            }
+                        }
+                        #[cfg(feature = "testing-era-boundaries")]
+                        let event_name = match download.kind {
+                            DownloadKind::InitialBlockDownload => "ibd_download_stream_error",
+                            DownloadKind::RuntimeOrphan => "orphan_download_stream_error",
+                        };
+                        #[cfg(feature = "testing-era-boundaries")]
+                        tracing::info!(
+                            target: LOG_TARGET,
+                            era_transition_event = event_name,
+                            timestamp_unix_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis(),
+                            timestamp_unix_ns = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_nanos(),
+                            target_block = ?download.orphan_info.orphan_id,
+                            blocks_received = download.total_blocks_received,
+                            failure = %e,
+                            "era-boundary experiment observed the {event_name} path handling a stream error"
+                        );
 
                         self.state = DownloaderState::Idle;
                         metrics::orphan_blocks_fetch_failed_total();
@@ -455,6 +640,7 @@ where
                                 orphan_info,
                                 known_blocks,
                                 download_started_at,
+                                self.kind,
                             );
 
                             self.state =
@@ -1310,5 +1496,41 @@ mod tests {
             downloader.as_mut().get_mut().state,
             DownloaderState::Idle
         ));
+    }
+
+    // Characterizes the existing request-start failure path; this is not a
+    // real-node era-transition regression or proof of a protocol refusal.
+    #[tokio::test]
+    async fn runtime_orphan_request_start_failure_after_rotation_leaves_downloader_idle() {
+        let chain = create_chain(4);
+        let parent = chain[2];
+        let orphan = chain[3];
+        let network = MockNetworkAdapter::new();
+        let requests = Arc::clone(&network.requests);
+        let mut downloader = OrphanBlocksDownloader::<_, usize>::new_for_runtime_orphans(
+            network,
+            ORPHAN_CACHE_SIZE,
+            REJECTED_CACHE_SIZE,
+        );
+        downloader
+            .enqueue_orphan(orphan, Some(parent), TEST_TIP.into(), TEST_LIB.into())
+            .unwrap();
+        let mut downloader = pin::pin!(downloader);
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+
+        assert!(downloader.as_mut().poll_next(&mut cx).is_pending());
+        assert!(matches!(downloader.state, DownloaderState::Requesting(_)));
+        assert!(requests.lock().unwrap().is_empty());
+        downloader.as_mut().get_mut().rotate_era(Era::new(1)).await;
+        assert!(downloader.as_mut().poll_next(&mut cx).is_pending());
+        assert!(matches!(downloader.state, DownloaderState::Idle));
+        assert!(!downloader.should_poll());
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].target, orphan);
+        assert_eq!(requests[0].local_tip, TEST_TIP.into());
+        assert_eq!(requests[0].lib, TEST_LIB.into());
+        assert!(requests[0].additional_blocks.is_empty());
+        drop(requests);
     }
 }
