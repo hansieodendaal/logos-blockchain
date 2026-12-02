@@ -127,7 +127,7 @@ jobs:
       # Build the testing-featured node binary required by tip_poll_self_heal.
       - name: Build testing binary for tip_poll_self_heal
         if: ${{ success() && env.PEER_SUCCEEDED != 'true' && steps.verify_local_ntp.conclusion == 'success' }}
-        run: cargo build --locked --release -p logos-blockchain-node --features testing-disable-proposal-publish
+        run: cargo build --locked --release -p logos-blockchain-node --features testing-disable-proposal-publish,testing-era-boundaries
         env:
           CARGO_INCREMENTAL: 0  # Disable incremental compilation
 

@@ -1,8 +1,13 @@
 #![allow(clippy::needless_for_each, reason = "Utoipa implementation")]
 
+#[cfg(feature = "testing-era-boundaries")]
+use std::ops::Deref;
+
 use axum::{Router, routing};
 use http::StatusCode;
 use lb_api_service::Backend;
+#[cfg(feature = "testing-era-boundaries")]
+use lb_chain_leader_service::proposal_control::ProposalPublicationControl;
 use lb_http_api_common::metrics::http_metrics_middleware;
 pub use lb_http_api_common::settings::AxumBackendSettings;
 use tokio::net::TcpListener;
@@ -16,6 +21,8 @@ use tracing::Level as TracingLevel;
 use utoipa::OpenApi as _;
 use utoipa_swagger_ui::SwaggerUi;
 
+#[cfg(feature = "testing-era-boundaries")]
+use crate::api::proposal_control;
 use crate::{
     RuntimeServiceId,
     api::{
@@ -29,14 +36,33 @@ macro_rules! build_router {
     };
 }
 
+#[cfg(feature = "testing-era-boundaries")]
+#[derive(Clone, Debug)]
+pub struct NodeApiSettings {
+    pub base: AxumBackendSettings,
+    pub proposal_publication: ProposalPublicationControl,
+}
+
+#[cfg(feature = "testing-era-boundaries")]
+impl Deref for NodeApiSettings {
+    type Target = AxumBackendSettings;
+
+    fn deref(&self) -> &Self::Target {
+        &self.base
+    }
+}
+
+#[cfg(not(feature = "testing-era-boundaries"))]
+pub type NodeApiSettings = AxumBackendSettings;
+
 pub struct AxumBackend {
-    settings: AxumBackendSettings,
+    settings: NodeApiSettings,
 }
 
 #[async_trait::async_trait]
 impl Backend<RuntimeServiceId> for AxumBackend {
     type Error = std::io::Error;
-    type Settings = AxumBackendSettings;
+    type Settings = NodeApiSettings;
 
     async fn new(settings: Self::Settings) -> Result<Self, Self::Error>
     where
@@ -48,6 +74,14 @@ impl Backend<RuntimeServiceId> for AxumBackend {
     async fn serve(self, handle: Handle) -> Result<(), Self::Error> {
         let app = api_routes!(build_router)
             .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()));
+
+        #[cfg(feature = "testing-era-boundaries")]
+        let app = app
+            .route(
+                "/testing/proposal-publication",
+                routing::get(proposal_control::get).put(proposal_control::set),
+            )
+            .layer(axum::Extension(self.settings.proposal_publication.clone()));
 
         let app = app
             .with_state(handle.clone())
@@ -86,8 +120,11 @@ impl Backend<RuntimeServiceId> for AxumBackend {
             app.merge(pprof_routes)
         };
 
-        let app =
-            restrict_browser_access(app, self.settings.cors_origins, self.settings.allowed_hosts);
+        let app = restrict_browser_access(
+            app,
+            self.settings.cors_origins.clone(),
+            self.settings.allowed_hosts.clone(),
+        );
 
         let listener = TcpListener::bind(&self.settings.address)
             .await

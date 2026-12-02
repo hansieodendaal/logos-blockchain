@@ -2,6 +2,8 @@ pub mod config;
 mod libp2p;
 pub use libp2p::messages::{AdditionalBlocks, BlocksRequest, max_blocks_response_size};
 mod messages;
+#[cfg(feature = "testing-era-boundaries")]
+pub mod observation;
 pub use messages::{SerialisedBlock, TipResponse, TipResponseFailureReason};
 mod fixtures;
 

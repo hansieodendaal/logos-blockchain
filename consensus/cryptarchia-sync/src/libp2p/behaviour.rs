@@ -3,6 +3,14 @@ use std::{
     mem,
     task::{Context, Poll},
 };
+#[cfg(feature = "testing-era-boundaries")]
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use educe::Educe;
 use futures::{AsyncWriteExt as _, FutureExt as _, StreamExt as _, future::BoxFuture};
@@ -19,8 +27,16 @@ use libp2p::{
 };
 use libp2p_stream::{Behaviour as StreamBehaviour, Control, IncomingStreams};
 use tokio::sync::{mpsc, mpsc::Sender, oneshot};
+#[cfg(feature = "testing-era-boundaries")]
+use tokio::time::sleep;
 use tracing::{debug, error, warn};
 
+#[cfg(feature = "testing-era-boundaries")]
+use crate::libp2p::provider::EraBoundaryResponseHold;
+#[cfg(feature = "testing-era-boundaries")]
+use crate::libp2p::testing::{RequestEvidence, timestamp_unix_ms, timestamp_unix_ns};
+#[cfg(feature = "testing-era-boundaries")]
+use crate::observation::{self, Observation};
 use crate::{
     BlocksProviderResponse, BlocksRequest, TipProviderResponse,
     config::Config,
@@ -64,6 +80,8 @@ pub struct BlocksResponseReader {
     pub peer_id: PeerId,
     pub stream: Libp2pStream,
     pub reply_channel: oneshot::Sender<BoxedStream<Result<SerialisedBlock, ChainSyncError>>>,
+    #[cfg(feature = "testing-era-boundaries")]
+    pub evidence: Option<RequestEvidence>,
 }
 
 impl BlocksResponseReader {
@@ -71,11 +89,14 @@ impl BlocksResponseReader {
         peer_id: PeerId,
         stream: Stream,
         reply_channel: oneshot::Sender<BoxedStream<Result<SerialisedBlock, ChainSyncError>>>,
+        #[cfg(feature = "testing-era-boundaries")] evidence: Option<RequestEvidence>,
     ) -> Self {
         Self {
             peer_id,
             stream,
             reply_channel,
+            #[cfg(feature = "testing-era-boundaries")]
+            evidence,
         }
     }
 }
@@ -135,6 +156,12 @@ pub struct Behaviour {
     old_era: Option<OldEra>,
     /// Configuration for the behaviour.
     config: Config,
+    /// The protocol active when the optional one-shot hold was configured.
+    #[cfg(feature = "testing-era-boundaries")]
+    testing_hold_protocol: Option<StreamProtocol>,
+    /// Shared across era states so the hold can only claim one request.
+    #[cfg(feature = "testing-era-boundaries")]
+    testing_hold_claimed: Arc<AtomicBool>,
     /// The largest response that carries a block: one that carries the largest
     /// block of any era. Chain-sync is fork digest-bound, but it serves blocks
     /// of all eras, so the maximum needs to take that into account.
@@ -188,6 +215,15 @@ struct OngoingRequests {
     config: Config,
     /// The largest response that carries a block.
     max_blocks_response_size: usize,
+    /// Protocol name for accepted inbound and outbound requests.
+    #[cfg(feature = "testing-era-boundaries")]
+    protocol_name: StreamProtocol,
+    #[cfg(feature = "testing-era-boundaries")]
+    local_peer_id: PeerId,
+    #[cfg(feature = "testing-era-boundaries")]
+    testing_hold_protocol: Option<StreamProtocol>,
+    #[cfg(feature = "testing-era-boundaries")]
+    testing_hold_claimed: Arc<AtomicBool>,
 }
 
 impl Behaviour {
@@ -200,24 +236,47 @@ impl Behaviour {
     /// If a response carrying a block of `max_block_size` bytes is larger than
     /// the largest message the network carries.
     #[must_use]
-    pub fn new(protocol_name: StreamProtocol, config: Config, max_block_size: usize) -> Self {
+    pub fn new(
+        #[cfg(feature = "testing-era-boundaries")] local_peer_id: PeerId,
+        protocol_name: StreamProtocol,
+        config: Config,
+        max_block_size: usize,
+    ) -> Self {
         let max_blocks_response_size = max_blocks_response_size(max_block_size);
         assert!(
             max_blocks_response_size <= lb_utils::net::MAX_WIRE_MESSAGE_SIZE,
             "A response carrying a block of {max_block_size} bytes is larger than the largest network message."
         );
         let stream_behaviour = StreamBehaviour::new();
+        #[cfg(feature = "testing-era-boundaries")]
+        let testing_hold_protocol = config
+            .testing_era_boundaries
+            .as_ref()
+            .and_then(|settings| settings.hold_provider_after_blocks)
+            .map(|_| protocol_name.clone());
+        #[cfg(feature = "testing-era-boundaries")]
+        let testing_hold_claimed = Arc::new(AtomicBool::new(false));
         let sync_protocol_state = SyncProtocolState::new(
             stream_behaviour.new_control(),
             protocol_name,
             config.clone(),
             max_blocks_response_size,
+            #[cfg(feature = "testing-era-boundaries")]
+            local_peer_id,
+            #[cfg(feature = "testing-era-boundaries")]
+            testing_hold_protocol.clone(),
+            #[cfg(feature = "testing-era-boundaries")]
+            Arc::clone(&testing_hold_claimed),
         );
         Self {
             stream_behaviour,
             sync_protocol_state,
             old_era: None,
             config,
+            #[cfg(feature = "testing-era-boundaries")]
+            testing_hold_protocol,
+            #[cfg(feature = "testing-era-boundaries")]
+            testing_hold_claimed,
             max_blocks_response_size,
         }
     }
@@ -241,6 +300,38 @@ impl Behaviour {
             );
         }
         self.finish_era_transition();
+        #[cfg(feature = "testing-era-boundaries")]
+        if self.config.testing_era_boundaries.is_some() {
+            if observation::node_journal_is_active() {
+                observation::emit(Observation::EraRotationStarted {
+                    previous_protocol: self.sync_protocol_state.protocol_name.to_string(),
+                    new_protocol: new_era_protocol_name.to_string(),
+                    pending_provider_responses: u64::try_from(
+                        self.sync_protocol_state
+                            .ongoing_requests
+                            .sending_blocks_responses
+                            .len(),
+                    )
+                    .expect("request count fits u64"),
+                });
+            }
+            tracing::info!(
+                target: LOG_TARGET,
+                era_transition_event = "era_rotation_started",
+                timestamp_unix_ms = timestamp_unix_ms(),
+                    timestamp_unix_ns = timestamp_unix_ns(),
+                previous_protocol = %self.sync_protocol_state.protocol_name,
+                new_protocol = %new_era_protocol_name,
+                pending_provider_responses = self
+                    .sync_protocol_state
+                    .ongoing_requests
+                    .sending_blocks_responses
+                    .len(),
+                "era-boundary experiment observed a chain-sync era rotation"
+            );
+        }
+        #[cfg(feature = "testing-era-boundaries")]
+        let local_peer_id = self.sync_protocol_state.ongoing_requests.local_peer_id;
         let previous_sync_state = mem::replace(
             &mut self.sync_protocol_state,
             SyncProtocolState::new(
@@ -248,12 +339,24 @@ impl Behaviour {
                 new_era_protocol_name,
                 self.config.clone(),
                 self.max_blocks_response_size,
+                #[cfg(feature = "testing-era-boundaries")]
+                local_peer_id,
+                #[cfg(feature = "testing-era-boundaries")]
+                self.testing_hold_protocol.clone(),
+                #[cfg(feature = "testing-era-boundaries")]
+                Arc::clone(&self.testing_hold_claimed),
             ),
         );
         // Switch to the new sync protocol right away by notifying the waker to
         // poll the swarm.
         previous_sync_state.ongoing_requests.try_notify_waker();
         self.old_era = Some(OldEra::new(previous_sync_state));
+        #[cfg(feature = "testing-era-boundaries")]
+        if self.config.testing_era_boundaries.is_some() && observation::node_journal_is_active() {
+            observation::emit(Observation::EraRotationCompleted {
+                new_protocol: self.sync_protocol_state.protocol_name.to_string(),
+            });
+        }
     }
 
     /// Ends the transition period of the old era: the requests and responses
@@ -261,6 +364,27 @@ impl Behaviour {
     /// since the new era's chain sync and the other protocols run over them
     /// too.
     pub fn finish_era_transition(&mut self) {
+        #[cfg(feature = "testing-era-boundaries")]
+        if let Some(old_era) = &self.old_era
+            && self.config.testing_era_boundaries.is_some()
+        {
+            if observation::node_journal_is_active() {
+                observation::emit(Observation::EraTransitionExpired {
+                    old_protocol: old_era.protocol_name().to_string(),
+                    pending_provider_responses: u64::try_from(old_era.pending_provider_responses())
+                        .expect("request count fits u64"),
+                });
+            }
+            tracing::info!(
+                target: LOG_TARGET,
+                era_transition_event = "era_transition_expired",
+                timestamp_unix_ms = timestamp_unix_ms(),
+                    timestamp_unix_ns = timestamp_unix_ns(),
+                old_protocol = %old_era.protocol_name(),
+                pending_provider_responses = old_era.pending_provider_responses(),
+                "era-boundary experiment observed old-era request expiry"
+            );
+        }
         self.old_era = None;
     }
 
@@ -298,6 +422,9 @@ impl SyncProtocolState {
         protocol_name: StreamProtocol,
         config: Config,
         max_blocks_response_size: usize,
+        #[cfg(feature = "testing-era-boundaries")] local_peer_id: PeerId,
+        #[cfg(feature = "testing-era-boundaries")] testing_hold_protocol: Option<StreamProtocol>,
+        #[cfg(feature = "testing-era-boundaries")] testing_hold_claimed: Arc<AtomicBool>,
     ) -> Self {
         let incoming_streams = control
             .accept(protocol_name.clone())
@@ -305,7 +432,18 @@ impl SyncProtocolState {
         Self {
             control,
             incoming_streams,
-            ongoing_requests: OngoingRequests::new(config, max_blocks_response_size),
+            ongoing_requests: OngoingRequests::new(
+                config,
+                max_blocks_response_size,
+                #[cfg(feature = "testing-era-boundaries")]
+                protocol_name.clone(),
+                #[cfg(feature = "testing-era-boundaries")]
+                local_peer_id,
+                #[cfg(feature = "testing-era-boundaries")]
+                testing_hold_protocol,
+                #[cfg(feature = "testing-era-boundaries")]
+                testing_hold_claimed,
+            ),
             protocol_name,
         }
     }
@@ -346,11 +484,92 @@ impl SyncProtocolState {
             additional_blocks,
         );
         let protocol_name = self.protocol_name.clone();
+        #[cfg(feature = "testing-era-boundaries")]
+        let evidence = self
+            .ongoing_requests
+            .config
+            .testing_era_boundaries
+            .as_ref()
+            .map(|_| {
+                RequestEvidence::new(
+                    peer_id,
+                    &protocol_name,
+                    request.target_block,
+                    request.known_blocks.local_tip,
+                    request.known_blocks.latest_immutable_block,
+                    request
+                        .known_blocks
+                        .additional_blocks
+                        .iter()
+                        .map(|id| format!("{id:?}"))
+                        .collect(),
+                )
+            });
 
-        self.ongoing_requests.sending_blocks_requests.push(
-            Downloader::send_blocks_request(peer_id, control, request, protocol_name, reply_sender)
-                .boxed(),
+        #[cfg(feature = "testing-era-boundaries")]
+        let hold =
+            self.ongoing_requests
+                .config
+                .testing_era_boundaries
+                .as_ref()
+                .and_then(|settings| settings.queued_request_hold.as_ref())
+                .filter(|hold| {
+                    hold.arm_file.as_ref().is_none_or(|path| path.exists())
+                        && evidence.as_ref().is_some_and(|request| {
+                            hold.provider_peer_id == request.peer_id.to_string()
+                                && hold.protocol == request.protocol
+                                && hold.requester_tip_not_equal_to.as_ref().is_none_or(|tip| {
+                                    tip != &format!("{:?}", request.requester_tip)
+                                })
+                        })
+                })
+                .map(|hold| {
+                    let selected = !hold.claimed.swap(true, Ordering::AcqRel);
+                    (hold.release_file.clone(), selected)
+                });
+        #[cfg(feature = "testing-era-boundaries")]
+        let queued_evidence = evidence.clone();
+        #[cfg(feature = "testing-era-boundaries")]
+        let hold_for_queue = hold.clone();
+        #[cfg(feature = "testing-era-boundaries")]
+        let evidence_for_queue = evidence.as_ref().map(RequestEvidence::observation);
+        let future = Downloader::send_blocks_request(
+            peer_id,
+            control,
+            request,
+            protocol_name,
+            reply_sender,
+            #[cfg(feature = "testing-era-boundaries")]
+            evidence,
         );
+        #[cfg(feature = "testing-era-boundaries")]
+        let future = async move {
+            if let Some((release_file, true)) = hold {
+                while !release_file.exists() {
+                    sleep(Duration::from_millis(50)).await;
+                }
+                let request = queued_evidence
+                    .as_ref()
+                    .expect("configured hold has evidence")
+                    .observation();
+                observation::emit(Observation::QueuedRequestReleased {
+                    request: request.clone(),
+                });
+                observation::emit(Observation::QueuedRequestFirstPolled { request });
+            }
+            future.await
+        }
+        .boxed();
+        #[cfg(not(feature = "testing-era-boundaries"))]
+        let future = future.boxed();
+        self.ongoing_requests.sending_blocks_requests.push(future);
+        #[cfg(feature = "testing-era-boundaries")]
+        if let Some((_, selected)) = hold_for_queue {
+            observation::emit(Observation::QueuedRequestCandidate {
+                request: evidence_for_queue.expect("configured hold has evidence"),
+                selected,
+            });
+        }
 
         self.ongoing_requests.try_notify_waker();
     }
@@ -372,7 +591,14 @@ impl SyncProtocolState {
 }
 
 impl OngoingRequests {
-    fn new(config: Config, max_blocks_response_size: usize) -> Self {
+    fn new(
+        config: Config,
+        max_blocks_response_size: usize,
+        #[cfg(feature = "testing-era-boundaries")] protocol_name: StreamProtocol,
+        #[cfg(feature = "testing-era-boundaries")] local_peer_id: PeerId,
+        #[cfg(feature = "testing-era-boundaries")] testing_hold_protocol: Option<StreamProtocol>,
+        #[cfg(feature = "testing-era-boundaries")] testing_hold_claimed: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             receiving_blocks_responses: FuturesUnordered::new(),
             sending_blocks_responses: FuturesUnordered::new(),
@@ -385,6 +611,14 @@ impl OngoingRequests {
             waker: None,
             config,
             max_blocks_response_size,
+            #[cfg(feature = "testing-era-boundaries")]
+            protocol_name,
+            #[cfg(feature = "testing-era-boundaries")]
+            local_peer_id,
+            #[cfg(feature = "testing-era-boundaries")]
+            testing_hold_protocol,
+            #[cfg(feature = "testing-era-boundaries")]
+            testing_hold_claimed,
         }
     }
 
@@ -398,6 +632,13 @@ impl OngoingRequests {
         Poll::Ready(ToSwarm::GenerateEvent(Event::TipRequest { reply_sender }))
     }
 
+    #[cfg_attr(
+        feature = "testing-era-boundaries",
+        expect(
+            clippy::too_many_lines,
+            reason = "Keep feature-gated request observation and hold setup adjacent to provider dispatch."
+        )
+    )]
     fn handle_blocks_request(
         &self,
         peer_id: PeerId,
@@ -406,6 +647,102 @@ impl OngoingRequests {
     ) -> Poll<ToSwarmEvent> {
         let (reply_sender, reply_receiver) = mpsc::channel(1);
         let max_response_size = self.max_blocks_response_size;
+        #[cfg(feature = "testing-era-boundaries")]
+        let evidence = self.config.testing_era_boundaries.as_ref().map(|_| {
+            RequestEvidence::new(
+                peer_id,
+                &self.protocol_name,
+                request.target_block,
+                request.known_blocks.local_tip,
+                request.known_blocks.latest_immutable_block,
+                request
+                    .known_blocks
+                    .additional_blocks
+                    .iter()
+                    .map(|id| format!("{id:?}"))
+                    .collect(),
+            )
+        });
+        #[cfg(feature = "testing-era-boundaries")]
+        if let Some(evidence) = &evidence {
+            if observation::node_journal_is_active() {
+                observation::emit(Observation::ProviderRequestAccepted {
+                    request: evidence.observation(),
+                });
+            }
+            tracing::info!(
+                target: LOG_TARGET,
+                era_transition_event = "provider_request_accepted",
+                timestamp_unix_ms = timestamp_unix_ms(),
+                    timestamp_unix_ns = timestamp_unix_ns(),
+                request_id = evidence.request_id,
+                request_key = %evidence.request_key,
+                peer_id = %evidence.peer_id,
+                protocol = %evidence.protocol,
+                target_block = ?evidence.target_block,
+                requester_tip = ?evidence.requester_tip,
+                latest_immutable_block = ?evidence.latest_immutable_block,
+                "era-boundary experiment observed an accepted block request"
+            );
+        }
+        #[cfg(feature = "testing-era-boundaries")]
+        let hold_after_blocks = self
+            .config
+            .testing_era_boundaries
+            .as_ref()
+            .and_then(|settings| settings.hold_provider_after_blocks)
+            .filter(|_| self.testing_hold_protocol.as_ref() == Some(&self.protocol_name))
+            .map(std::num::NonZeroUsize::get);
+        #[cfg(feature = "testing-era-boundaries")]
+        let response_hold = EraBoundaryResponseHold {
+            evidence,
+            provider_peer_id: self.local_peer_id,
+            after_blocks: hold_after_blocks,
+            selected_peer_id: self
+                .config
+                .testing_era_boundaries
+                .as_ref()
+                .and_then(|settings| settings.hold_provider_for_peer_id.clone()),
+            selected_protocol: self
+                .config
+                .testing_era_boundaries
+                .as_ref()
+                .and_then(|settings| settings.hold_provider_for_protocol.clone())
+                .or_else(|| self.testing_hold_protocol.as_ref().map(ToString::to_string)),
+            requester_tip_not_equal_to: self.config.testing_era_boundaries.as_ref().and_then(
+                |settings| {
+                    settings
+                        .hold_provider_for_requester_tip_not_equal_to
+                        .clone()
+                },
+            ),
+            selected_provider_peer_id: self
+                .config
+                .testing_era_boundaries
+                .as_ref()
+                .and_then(|settings| settings.hold_provider_for_provider_peer_id.clone()),
+            selected_target: self
+                .config
+                .testing_era_boundaries
+                .as_ref()
+                .and_then(|settings| settings.hold_provider_for_target.clone()),
+            selected_requester_tip: self
+                .config
+                .testing_era_boundaries
+                .as_ref()
+                .and_then(|settings| settings.hold_provider_for_requester_tip.clone()),
+            selected_latest_immutable: self
+                .config
+                .testing_era_boundaries
+                .as_ref()
+                .and_then(|settings| settings.hold_provider_for_latest_immutable.clone()),
+            selected_additional_blocks: self
+                .config
+                .testing_era_boundaries
+                .as_ref()
+                .and_then(|settings| settings.hold_provider_for_additional_blocks.clone()),
+            claimed: Arc::clone(&self.testing_hold_claimed),
+        };
 
         self.sending_blocks_responses.push(
             Provider::provide_blocks(
@@ -415,6 +752,8 @@ impl OngoingRequests {
                 max_response_size,
                 self.config.peer_response_timeout,
                 self.config.inbound_download_stream_timeout,
+                #[cfg(feature = "testing-era-boundaries")]
+                response_hold,
             )
             .boxed(),
         );
@@ -714,6 +1053,11 @@ impl NetworkBehaviour for Behaviour {
 #[cfg(test)]
 mod tests {
     use std::{iter, time::Duration};
+    #[cfg(feature = "testing-era-boundaries")]
+    use std::{
+        fs,
+        sync::{Arc, atomic::Ordering},
+    };
 
     use futures::StreamExt as _;
     use lb_core::{
@@ -724,8 +1068,15 @@ mod tests {
     use libp2p::{Multiaddr, PeerId, StreamProtocol, Swarm, bytes::Bytes, swarm::SwarmEvent};
     use libp2p_swarm_test::SwarmExt as _;
     use rand::{Rng as _, thread_rng};
-    use tokio::sync::{mpsc, oneshot};
+    #[cfg(feature = "testing-era-boundaries")]
+    use tempfile::tempdir;
+    use tokio::{
+        sync::{mpsc, oneshot},
+        time::timeout,
+    };
 
+    #[cfg(feature = "testing-era-boundaries")]
+    use crate::config::{EraBoundaryTestingConfig, QueuedRequestHold};
     use crate::{
         AdditionalBlocks, BlocksProviderResponse, BlocksUnavailableReason, DynError,
         ProviderResponse, TipProviderResponse,
@@ -739,12 +1090,192 @@ mod tests {
         messages::{SerialisedBlock, TipResponse},
     };
 
+    #[cfg(feature = "testing-era-boundaries")]
+    #[tokio::test]
+    async fn queued_request_hold_selects_peer_protocol_and_armed_tip_once() {
+        let directory = tempdir().unwrap();
+        let arm_file = directory.path().join("arm");
+        let provider = PeerId::random();
+        let hold = QueuedRequestHold {
+            provider_peer_id: provider.to_string(),
+            protocol: "/tests/chain-sync".to_owned(),
+            release_file: directory.path().join("release"),
+            arm_file: Some(arm_file.clone()),
+            requester_tip_not_equal_to: Some(format!("{:?}", HeaderId::from([2; 32]))),
+            claimed: Arc::default(),
+        };
+        let config = Config {
+            peer_response_timeout: Duration::from_secs(1),
+            max_inbound_requests: 4.try_into().unwrap(),
+            inbound_download_stream_timeout: Duration::from_secs(120),
+            testing_era_boundaries: Some(EraBoundaryTestingConfig {
+                queued_request_hold: Some(hold.clone()),
+                ..Default::default()
+            }),
+        };
+        let mut requester = new_swarm_with_quic(config);
+        let request = |requester: &mut Swarm<Behaviour>, peer, tip| {
+            request_blocks(
+                requester,
+                1,
+                HeaderId::from([1; 32]),
+                tip,
+                HeaderId::from([3; 32]),
+                &AdditionalBlocks::empty(),
+                peer,
+            )
+        };
+        let _unarmed = request(&mut requester, provider, HeaderId::from([4; 32]));
+        assert!(!hold.claimed.load(Ordering::Acquire));
+        fs::write(arm_file, b"arm").unwrap();
+        let _wrong_peer = request(&mut requester, PeerId::random(), HeaderId::from([4; 32]));
+        let _excluded_tip = request(&mut requester, provider, HeaderId::from([2; 32]));
+        requester.behaviour_mut().sync_protocol_state.protocol_name =
+            StreamProtocol::new("/tests/other");
+        let _wrong_protocol = request(&mut requester, provider, HeaderId::from([4; 32]));
+        requester.behaviour_mut().sync_protocol_state.protocol_name =
+            StreamProtocol::new("/tests/chain-sync");
+        assert!(!hold.claimed.load(Ordering::Acquire));
+        let _selected = request(&mut requester, provider, HeaderId::from([4; 32]));
+        assert!(hold.claimed.load(Ordering::Acquire));
+        let _duplicate = request(&mut requester, provider, HeaderId::from([4; 32]));
+        assert!(hold.claimed.load(Ordering::Acquire));
+    }
+
+    #[cfg(feature = "testing-era-boundaries")]
+    #[tokio::test]
+    async fn selected_queued_request_waits_for_release_across_rotation() {
+        let config = Config {
+            peer_response_timeout: Duration::from_secs(1),
+            max_inbound_requests: 4.try_into().unwrap(),
+            inbound_download_stream_timeout: Duration::from_secs(120),
+            testing_era_boundaries: None,
+        };
+        let (mut provider, provider_peer, mut requester) =
+            connect_provider_and_downloader(config).await;
+        let directory = tempdir().unwrap();
+        let release_file = directory.path().join("release");
+        let f0 = requester
+            .behaviour()
+            .sync_protocol_state
+            .protocol_name
+            .clone();
+        let hold = QueuedRequestHold {
+            provider_peer_id: provider_peer.to_string(),
+            protocol: f0.to_string(),
+            release_file: release_file.clone(),
+            arm_file: None,
+            requester_tip_not_equal_to: None,
+            claimed: Arc::default(),
+        };
+        requester
+            .behaviour_mut()
+            .sync_protocol_state
+            .ongoing_requests
+            .config
+            .testing_era_boundaries = Some(EraBoundaryTestingConfig {
+            queued_request_hold: Some(hold.clone()),
+            ..Default::default()
+        });
+        let mut replies = request_blocks(
+            &mut requester,
+            1,
+            HeaderId::from([1; 32]),
+            HeaderId::from([2; 32]),
+            HeaderId::from([3; 32]),
+            &AdditionalBlocks::empty(),
+            provider_peer,
+        );
+        assert!(hold.claimed.load(Ordering::Acquire));
+        let reply = replies.pop().unwrap();
+        let mut reply = Box::pin(reply);
+        assert!(
+            timeout(Duration::from_millis(100), async {
+                loop {
+                    tokio::select! {
+                        result = &mut reply => return result,
+                        _ = requester.next() => {},
+                        _ = provider.next() => {},
+                    }
+                }
+            })
+            .await
+            .is_err()
+        );
+        let f1 = StreamProtocol::new("/tests/chain-sync-f1");
+        requester.behaviour_mut().start_new_era(f1.clone());
+        provider.behaviour_mut().start_new_era(f1);
+        fs::write(release_file, b"release").unwrap();
+        tokio::spawn(async move { requester.loop_on_next().await });
+        tokio::spawn(run_provider(provider, StandardProvider { blocks_count: 1 }));
+        assert!(
+            timeout(Duration::from_secs(10), reply)
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn queued_old_era_request_loses_reply_after_both_swarms_rotate() {
+        let config = Config {
+            peer_response_timeout: Duration::from_secs(1),
+            max_inbound_requests: 4.try_into().unwrap(),
+            inbound_download_stream_timeout: Duration::from_secs(120),
+            #[cfg(feature = "testing-era-boundaries")]
+            testing_era_boundaries: None,
+        };
+        let (mut provider, provider_peer, mut requester) =
+            connect_provider_and_downloader(config).await;
+        let f0 = requester
+            .behaviour()
+            .sync_protocol_state
+            .protocol_name
+            .clone();
+        let mut replies = request_blocks(
+            &mut requester,
+            1,
+            HeaderId::from([1; 32]),
+            HeaderId::from([2; 32]),
+            HeaderId::from([3; 32]),
+            &AdditionalBlocks::empty(),
+            provider_peer,
+        );
+        assert_eq!(
+            requester
+                .behaviour()
+                .sync_protocol_state
+                .ongoing_requests
+                .sending_blocks_requests
+                .len(),
+            1
+        );
+
+        let f1 = StreamProtocol::new("/tests/chain-sync-f1");
+        requester.behaviour_mut().start_new_era(f1.clone());
+        provider.behaviour_mut().start_new_era(f1);
+        assert!(requester.behaviour().old_era.is_some());
+        assert_ne!(requester.behaviour().sync_protocol_state.protocol_name, f0);
+
+        tokio::spawn(async move { requester.loop_on_next().await });
+        tokio::spawn(run_provider(provider, StandardProvider { blocks_count: 1 }));
+        let reply = replies.pop().unwrap();
+        assert!(
+            timeout(Duration::from_secs(10), reply)
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn test_block_sync_between_two_swarms() {
         let config = Config {
             peer_response_timeout: Duration::from_secs(1),
             max_inbound_requests: 4.try_into().unwrap(),
             inbound_download_stream_timeout: Duration::from_secs(120),
+            #[cfg(feature = "testing-era-boundaries")]
+            testing_era_boundaries: None,
         };
         let (mut downloader_swarm, provider_peer_id) =
             start_provider_and_downloader(200, config).await;
@@ -773,6 +1304,8 @@ mod tests {
             peer_response_timeout: Duration::from_secs(1),
             max_inbound_requests: 4.try_into().unwrap(),
             inbound_download_stream_timeout: Duration::from_secs(120),
+            #[cfg(feature = "testing-era-boundaries")]
+            testing_era_boundaries: None,
         };
         let (mut downloader_swarm, provider_peer_id) =
             start_provider_and_downloader(1, config.clone()).await;
@@ -801,6 +1334,8 @@ mod tests {
             peer_response_timeout: Duration::from_secs(1),
             max_inbound_requests: 4.try_into().unwrap(),
             inbound_download_stream_timeout: Duration::from_secs(120),
+            #[cfg(feature = "testing-era-boundaries")]
+            testing_era_boundaries: None,
         };
         let (mut downloader_swarm, provider_peer_id) =
             start_provider_and_downloader(0, config).await;
@@ -824,6 +1359,8 @@ mod tests {
             peer_response_timeout: Duration::from_secs(5),
             max_inbound_requests: 4.try_into().unwrap(),
             inbound_download_stream_timeout: Duration::from_secs(120),
+            #[cfg(feature = "testing-era-boundaries")]
+            testing_era_boundaries: None,
         };
         let (provider_swarm, provider_peer_id, provider_addr) =
             setup_provider_swarm(config.clone());
@@ -879,7 +1416,7 @@ mod tests {
 
         tokio::spawn(async move { downloader_swarm.loop_on_next().await });
 
-        tokio::time::timeout(Duration::from_secs(10), async move {
+        timeout(Duration::from_secs(10), async move {
             // Exactly `max_inbound_requests` downloads reach the provider.
             for _ in 0..config.max_inbound_requests.get() {
                 download_rx.recv().await.unwrap();
@@ -907,6 +1444,8 @@ mod tests {
             peer_response_timeout: Duration::from_secs(1),
             max_inbound_requests: 4.try_into().unwrap(),
             inbound_download_stream_timeout: Duration::from_secs(120),
+            #[cfg(feature = "testing-era-boundaries")]
+            testing_era_boundaries: None,
         };
         let mut provider_swarm = new_swarm_with_quic(config.clone());
         let provider_swarm_peer_id = *provider_swarm.local_peer_id();
@@ -954,6 +1493,8 @@ mod tests {
             peer_response_timeout: Duration::from_secs(1),
             max_inbound_requests: 4.try_into().unwrap(),
             inbound_download_stream_timeout: Duration::from_secs(120),
+            #[cfg(feature = "testing-era-boundaries")]
+            testing_era_boundaries: None,
         };
         let (mut downloader_swarm, provider_peer_id) = start_rejecting_provider(config).await;
 
@@ -972,6 +1513,8 @@ mod tests {
             peer_response_timeout: Duration::from_secs(1),
             max_inbound_requests: 4.try_into().unwrap(),
             inbound_download_stream_timeout: Duration::from_secs(120),
+            #[cfg(feature = "testing-era-boundaries")]
+            testing_era_boundaries: None,
         };
         let (mut downloader_swarm, provider_peer_id) = start_rejecting_provider(config).await;
 
@@ -999,6 +1542,8 @@ mod tests {
             peer_response_timeout: Duration::from_secs(1),
             max_inbound_requests: 4.try_into().unwrap(),
             inbound_download_stream_timeout: Duration::from_secs(120),
+            #[cfg(feature = "testing-era-boundaries")]
+            testing_era_boundaries: None,
         };
         let (mut downloader_swarm, provider_peer_id) =
             start_provider_with_stream_error(config).await;
@@ -1027,6 +1572,8 @@ mod tests {
             peer_response_timeout: Duration::from_secs(1),
             max_inbound_requests: 4.try_into().unwrap(),
             inbound_download_stream_timeout: Duration::from_secs(120),
+            #[cfg(feature = "testing-era-boundaries")]
+            testing_era_boundaries: None,
         };
         let (mut provider_swarm, provider_peer_id, mut downloader_swarm) =
             connect_provider_and_downloader(config).await;
@@ -1058,7 +1605,7 @@ mod tests {
 
         tokio::spawn(async move { downloader_swarm.loop_on_next().await });
 
-        let (blocks, errors) = tokio::time::timeout(
+        let (blocks, errors) = timeout(
             Duration::from_secs(10),
             wait_block_messages(reply_receivers),
         )
@@ -1075,6 +1622,8 @@ mod tests {
             peer_response_timeout: Duration::from_secs(1),
             max_inbound_requests: 4.try_into().unwrap(),
             inbound_download_stream_timeout: Duration::from_secs(120),
+            #[cfg(feature = "testing-era-boundaries")]
+            testing_era_boundaries: None,
         };
         let (mut provider_swarm, provider_peer_id, mut downloader_swarm) =
             connect_provider_and_downloader(config).await;
@@ -1107,7 +1656,7 @@ mod tests {
 
         tokio::spawn(async move { downloader_swarm.loop_on_next().await });
 
-        let (blocks, errors) = tokio::time::timeout(
+        let (blocks, errors) = timeout(
             Duration::from_secs(10),
             wait_block_messages(reply_receivers),
         )
@@ -1124,6 +1673,8 @@ mod tests {
             peer_response_timeout: Duration::from_secs(1),
             max_inbound_requests: 4.try_into().unwrap(),
             inbound_download_stream_timeout: Duration::from_secs(120),
+            #[cfg(feature = "testing-era-boundaries")]
+            testing_era_boundaries: None,
         };
         let (mut provider_swarm, provider_peer_id, mut downloader_swarm) =
             connect_provider_and_downloader(config).await;
@@ -1165,6 +1716,8 @@ mod tests {
             peer_response_timeout: Duration::from_secs(1),
             max_inbound_requests: 1.try_into().unwrap(),
             inbound_download_stream_timeout: Duration::from_secs(120),
+            #[cfg(feature = "testing-era-boundaries")]
+            testing_era_boundaries: None,
         };
         let blocks_count = 400;
         let (provider_swarm, provider_peer_id, provider_addr) =
@@ -1192,7 +1745,7 @@ mod tests {
         // Start a download that is never consumed.
         let _stalled = request(&mut downloader_swarm);
         drop(
-            tokio::time::timeout(Duration::from_secs(3), async {
+            timeout(Duration::from_secs(3), async {
                 loop {
                     downloader_swarm.select_next_some().await;
                 }
@@ -1218,6 +1771,8 @@ mod tests {
             peer_response_timeout: Duration::from_secs(1),
             max_inbound_requests: 1.try_into().unwrap(),
             inbound_download_stream_timeout: Duration::from_secs(120),
+            #[cfg(feature = "testing-era-boundaries")]
+            testing_era_boundaries: None,
         };
         let blocks_count = 400;
         let (provider_swarm, provider_peer_id, provider_addr) =
@@ -1284,6 +1839,8 @@ mod tests {
             peer_response_timeout: Duration::from_secs(1),
             max_inbound_requests: 1.try_into().unwrap(),
             inbound_download_stream_timeout: Duration::from_secs(2),
+            #[cfg(feature = "testing-era-boundaries")]
+            testing_era_boundaries: None,
         };
         let (provider_swarm, provider_peer_id, provider_addr) =
             setup_provider_swarm(config.clone());
@@ -1605,13 +2162,17 @@ mod tests {
 
     fn new_swarm_with_quic(config: Config) -> Swarm<Behaviour> {
         let keypair = libp2p::identity::Keypair::generate_ed25519();
+        #[cfg(feature = "testing-era-boundaries")]
+        let local_peer_id = PeerId::from(keypair.public());
         libp2p::SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
             .with_quic()
             .with_dns()
             .unwrap()
-            .with_behaviour(|_| {
+            .with_behaviour(|_keypair| {
                 Behaviour::new(
+                    #[cfg(feature = "testing-era-boundaries")]
+                    local_peer_id,
                     StreamProtocol::new("/tests/chain-sync"),
                     config,
                     Block::<()>::max_encoded_size(BLOCK_LIMITS),
