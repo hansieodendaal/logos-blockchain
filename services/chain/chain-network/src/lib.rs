@@ -495,7 +495,10 @@ where
                                 orphan_downloader.insert_rejected_block(header_id);
                                 continue;
                             }
-                            Err(DoNotProcessBlock::AlreadyApplied) => continue,
+                            Err(DoNotProcessBlock::AlreadyApplied) => {
+                                orphan_downloader.mark_last_block_applied();
+                                continue;
+                            }
                         }
 
                         Self::log_received_block(block.transactions_iter().len());
@@ -510,6 +513,7 @@ where
                                         },
                                     );
                                 }
+                                orphan_downloader.mark_last_block_applied();
                                 trace!(target: LOG_TARGET, {
                                     counter.consensus_processed_blocks = 1
                                 }, "Processed consensus block");

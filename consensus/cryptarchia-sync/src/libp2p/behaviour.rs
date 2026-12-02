@@ -1052,12 +1052,12 @@ impl NetworkBehaviour for Behaviour {
 
 #[cfg(test)]
 mod tests {
-    use std::{iter, time::Duration};
     #[cfg(feature = "testing-era-boundaries")]
     use std::{
         fs,
         sync::{Arc, atomic::Ordering},
     };
+    use std::{iter, time::Duration};
 
     use futures::StreamExt as _;
     use lb_core::{

@@ -1,6 +1,57 @@
 # WP2C queued-request investigation
 
-## Refreshed Stage A outcome
+## Post-rebase correction-branch outcomes
+
+Both queued-request scenarios were run individually after the upstream rebase
+and WP2B correction review, with `testing-era-boundaries`, automatic node
+selection, concurrency 1, and retries 0.
+
+### WP2C-A — queued IBD
+
+**Passed.** The evidence proves a genuine F0 IBD request was queued and left
+unpolled while both selected nodes rotated to F1. The requester then first
+polled the retained F0 future; the provider refused its unsupported F0 stream,
+and the failure reached the IBD downloader. Normal IBD initiated and completed
+the F1 replacement without a test-side retry. The original target was on the
+resulting canonical ancestry, and convergence and both-node health passed.
+Typed evidence verification passed.
+
+- RTK wrapper capture: `/tmp/wp2ca-corrected-20261201.log`.
+- Scenario evidence: `tests/cucumber_tests/temp/cucumber_artefacts/Era boundary recovery/IBD_continues_after_a_queued_F0_request_crosses_era_rotation/attempt_1/era_boundary_recovery_evidence.ndjson`.
+- Requester journal: `.../attempt_1/NODE_2_X30Og4/era_observations.ndjson`.
+- Provider journal: `.../attempt_1/NODE_1_jo7fmY/era_observations.ndjson`.
+
+### WP2C-B — queued runtime orphan
+
+**RED.** This result is independent of WP2B's established-stream recovery
+correction. Initial IBD completed and a genuine missing-parent orphan was
+queued as local request 3 under the captured F0 protocol. The typed evidence
+records provider F1 rotation at sequence 26, requester F1 rotation at 55,
+first poll of the original F0 future at 57, an actual unsupported-protocol
+opening refusal at 58, and delivery to the orphan downloader at 59 as a
+request-start failure. No F1 replacement was initiated during the 180-second
+observation window. The run ended with one recovery assertion failed; the
+original orphan remained unresolved, so convergence, finality, and health were
+not accepted for this scenario.
+
+- Initial RTK wrapper result: `/tmp/wp2cb-corrected-20261201.log` (nonzero, as
+  expected for the recovery assertion).
+- Raw diagnostic result: `/tmp/wp2cb-corrected-raw-20261201.log` (one scenario,
+  31 steps: 30 passed, 1 failed).
+- Scenario evidence:
+  `tests/cucumber_tests/temp/cucumber_artefacts/Era boundary recovery/Runtime_orphan_synchronization_continues_after_a_queued_F0_request_crosses_era_rotation/attempt_1/era_boundary_recovery_evidence.ndjson`.
+- Requester journal: `.../attempt_1/NODE_2_1UFQe5/era_observations.ndjson`.
+- Provider journal: `.../attempt_1/NODE_1_BxiB9i/era_observations.ndjson`.
+
+The production loss point is the runtime orphan downloader's `Requesting`
+error branch: the original orphan has already been dequeued, and the failed
+request start transitions to `Idle` without retaining its orphan context. The
+WP2B correction deliberately leaves that branch unchanged. A follow-up should
+retain the orphan and missing-parent context and initiate one bounded F1
+replacement only for an eligible transition-related F0 opening failure; it
+must preserve ordinary handling for unrelated request-start errors.
+
+## Stage A baseline outcome before WP2B correction acceptance
 
 On the rebased experimental baseline at
 `3c441a63cf0f2df8df949b5cef7f6620a231594c`, WP2C-B is **RED**. Its typed
@@ -25,6 +76,15 @@ as comparison evidence only.
 
 These initial results used the WP2B correction. Subsequent WP2B extraction and
 independent baseline results are recorded in
+[ORPHAN_RECOVERY_BASELINE.md](ORPHAN_RECOVERY_BASELINE.md).
+
+The runtime-orphan scenario was rerun against the refined WP2B correction on
+2026-11-30. It reproduced the same independent request-start failure: the
+queued F0 future was released after both F1 rotations, first polled using its
+captured F0 protocol, and refused by the provider. The error reached the
+orphan downloader, but no F1 replacement was observed during the 180-second
+window. This remains RED and does not contradict WP2B's established-stream
+recovery correction; details and evidence paths are in
 [ORPHAN_RECOVERY_BASELINE.md](ORPHAN_RECOVERY_BASELINE.md).
 
 ## Gate 0: invariant and baseline

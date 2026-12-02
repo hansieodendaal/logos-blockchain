@@ -20,22 +20,24 @@ The Cucumber feature contains four established real-node scenarios:
 3. **WP2B — Runtime orphan recovery:** after initial IBD, a genuine block with
    missing ancestry starts the normal orphan downloader. The scenario expects
    the F0 request interrupted at expiry to continue under F1 and resolve the
-   original orphan without a test-side retrigger. On the refreshed clean
-   baseline this assertion is RED: the active continuation is lost after the
-   stream error. The separately preserved correction is not included in the
-   experimental branch.
+   original orphan without a test-side retrigger. It is RED on the clean
+   experimental baseline. The scoped correction branch now passes this
+   scenario with retained applied ancestry, convergence, finalized ancestry,
+   healthy participants, and typed evidence verification.
 4. **A2–A4 — Multiple interactions:** two providers and two requesters create a
    selected faulted interaction and an independent control interaction. The
    control traffic completes normally while the selected interaction recovers.
 
 Two additional WP2C scenarios hold a selected outbound request before its
-first poll until both participants rotate. The earlier queued IBD pass has not
-been repeated on the refreshed baseline. WP2C-B was rerun after the rebase: it
-reached the expected F0 opening refusal, delivered the failure to the runtime
-orphan downloader, and observed no autonomous F1 replacement within 180
-seconds. See [WP2C_BASELINE.md](WP2C_BASELINE.md) and
-[ORPHAN_RECOVERY_BASELINE.md](ORPHAN_RECOVERY_BASELINE.md) for the current
-results and evidence.
+first poll until both participants rotate. On the rebased correction branch,
+WP2C-A passes: IBD receives the actual F0 opening failure, starts its normal
+F1 replacement and completes. WP2C-B remains RED: the actual F0 opening
+refusal reaches the runtime orphan downloader's `Requesting` path, which loses
+the dequeued orphan and starts no F1 replacement during 180 seconds. This is
+independent of WP2B's established-stream correction. The five other scenarios
+passed on the correction branch. See [WP2C_BASELINE.md](WP2C_BASELINE.md),
+[ORPHAN_RECOVERY_BASELINE.md](ORPHAN_RECOVERY_BASELINE.md), and
+[INVARIANTS.md](INVARIANTS.md) for classifications and evidence paths.
 
 The feature file states each scenario's topology and distinguishing invariant.
 The invariant catalogue describes the limits of the evidence and the remaining
@@ -74,12 +76,15 @@ provider/requester block-ID equality. Human-readable logs are diagnostic, not
 authoritative evidence. Missing, malformed, ambiguous, or contradictory typed
 evidence fails verification.
 
-The WP2B production correction that resumes orphan ancestry recovery after an
-interrupted stream is preserved separately in
+The extracted baseline's WP2B production correction is preserved in
 [WP2B_PRODUCTION_CORRECTION.patch](WP2B_PRODUCTION_CORRECTION.patch). The
-experimental baseline excludes that correction so WP2B and WP2C-B can be
-investigated independently. The test facility does not redesign era activation,
-expiry, synchronization, consensus, fork choice, or block validation.
+scoped correction branch refines and accepts established-stream orphan
+recovery after rebase. WP2C-B remains a separate request-establishment
+failure; no correction for it is included. See
+[ORPHAN_RECOVERY_BASELINE.md](ORPHAN_RECOVERY_BASELINE.md) for the reviewed
+error classification, recovery bounds, real-node outcomes, and evidence. The
+WP2B correction does not change era activation, protocol admission, expiry,
+consensus, fork choice, or block validation.
 
 The clean experimental branch was rebased onto upstream `master` at
 `b096f848aee02aee5e9f970f7fb2a4c12288e155`. Relevant upstream changes include
@@ -111,3 +116,5 @@ from process clocks. Artifact preservation follows the existing manual policy.
   run, artifact, and diagnostic procedures.
 - [ORPHAN_RECOVERY_BASELINE.md](ORPHAN_RECOVERY_BASELINE.md) compares the
   extracted-baseline WP2B and WP2C-B failures and correction options.
+- [WP2C_BASELINE.md](WP2C_BASELINE.md) records the queued IBD and runtime
+  orphan lifecycle outcomes separately.

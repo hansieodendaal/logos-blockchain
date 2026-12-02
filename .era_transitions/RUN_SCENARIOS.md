@@ -39,37 +39,32 @@ cargo test --locked \
   -- --name "IBD recovers after an in-flight old-era block request expires"
 ```
 
-## Run all four scenarios sequentially
+## Run all six scenarios sequentially
 
-Run the following from the repository root in one shell. Each Cargo command
-finishes before the next begins; a nonzero result should be investigated before
-continuing.
+Run each command from the repository root, one at a time, recording its exit
+status and evidence directory before starting the next scenario. WP2C-B is
+currently expected to fail its recovery acceptance assertion on the corrected
+WP2B branch; preserve that attempt as RED evidence and continue with the other
+regressions.
 
 ```bash
 unset LOGOS_BLOCKCHAIN_NODE_BIN
 export CUCUMBER_RETRIES=0
 export MAX_CUCUMBER_CONCURRENT_SCENARIOS=1
-set -e
 
 cargo test --locked -p logos-blockchain-tests --features cucumber,testing-era-boundaries --test cucumber -- --name "IBD recovers after an in-flight old-era block request expires"
 cargo test --locked -p logos-blockchain-tests --features cucumber,testing-era-boundaries --test cucumber -- --name "An unselected F0 request completes while a selected concurrent request expires"
 cargo test --locked -p logos-blockchain-tests --features cucumber,testing-era-boundaries --test cucumber -- --name "A runtime orphan download recovers after its F0 request expires"
+cargo test --locked -p logos-blockchain-tests --features cucumber,testing-era-boundaries --test cucumber -- --name "IBD continues after a queued F0 request crosses era rotation"
+cargo test --locked -p logos-blockchain-tests --features cucumber,testing-era-boundaries --test cucumber -- --name "Runtime orphan synchronization continues after a queued F0 request crosses era rotation"
 cargo test --locked -p logos-blockchain-tests --features cucumber,testing-era-boundaries --test cucumber -- --name "Explicit interactions isolate the selected request across multiple providers and requesters"
 ```
 
-## Run the queued-request investigations
-
-Run each scenario separately with the same environment and feature settings:
-
-```bash
-cargo test --locked -p logos-blockchain-tests --features cucumber,testing-era-boundaries --test cucumber -- --name "IBD continues after a queued F0 request crosses era rotation"
-cargo test --locked -p logos-blockchain-tests --features cucumber,testing-era-boundaries --test cucumber -- --name "Runtime orphan synchronization continues after a queued F0 request crosses era rotation"
-```
-
-These scenarios release a selected outbound future only after both nodes have
-reported F1 rotation. The expected F0 opening failure is setup evidence, not a
-passing recovery result: inspect the downloader, replacement request, and final
-state separately. See `WP2C_BASELINE.md` for the observed classifications.
+The queued-request scenarios release a selected outbound future only after
+both nodes have reported F1 rotation. The expected F0 opening failure is setup
+evidence, not a passing recovery result: inspect the downloader, replacement
+request, and final state separately. See `WP2C_BASELINE.md` for the observed
+classifications.
 
 `CUCUMBER_RETRIES=0` disables scenario retries. The runner reads
 `MAX_CUCUMBER_CONCURRENT_SCENARIOS=1` to keep scenario execution serial. Cargo's

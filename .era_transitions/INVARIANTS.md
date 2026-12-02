@@ -15,9 +15,12 @@
 - **Not yet tested**: no decisive regression establishes the behavior.
 - **Outside this experiment**: another issue or workstream owns the coverage.
 
-The four existing real-node scenarios were reported passing individually with
-retries disabled and typed evidence verification. The catalogue keeps each
-claim within the topology and lifecycle that its scenario actually exercises.
+The six requested real-node scenarios were run on the rebased correction
+branch, individually with retries disabled. WP1, WP2A, WP2B, WP2C-A, and A2–A4
+passed their scenario acceptance and typed evidence verification. WP2C-B
+established the queued-F0 opening refusal and failed autonomous recovery; it is
+recorded as RED, not as a passing regression. The catalogue keeps each claim
+within the topology and lifecycle that its scenario actually exercises.
 Missing or contradictory observations fail verification; they are not
 evidence that an event did not occur.
 
@@ -27,7 +30,7 @@ evidence that an event did not occur.
 | --- | --- | --- |
 | WP1 — `IBD recovers after an in-flight old-era block request expires` | Verified by reported real-node run | A requester starts an F0 IBD request before activation, receives and applies partial progress, remains unfinished through transition grace, observes expiry interruption, automatically replaces the request under F1, completes IBD, retains valid progress on canonical ancestry, and converges with finality continuity and healthy participants. |
 | WP2A — `An unselected F0 request completes while a selected concurrent request expires` | Verified by reported real-node run | Two distinguishable F0 requests overlap at one provider. The selected requester is held after partial progress and automatically recovers after expiry; the unselected requester completes normally before expiry. This does not establish every concurrent-expiry or same-context collision case. |
-| WP2B — `A runtime orphan download recovers after its F0 request expires` | RED on the refreshed clean baseline; previously passed with the separately preserved correction | After initial IBD, a genuine missing-ancestry block enters the normal orphan downloader. The F0 request receives five responses and records four valid block applications before expiry; its stream interruption reaches the downloader, but autonomous continuation is not observed. |
+| WP2B — `A runtime orphan download recovers after its F0 request expires` | Verified by post-rebase corrected real-node run; RED on the clean experimental baseline | After initial IBD, a genuine missing-ancestry block enters the normal orphan downloader. The corrected path classifies the typed response EOF, retains the original orphan and last applied ancestry point, resumes once under F1, and resolves the orphan. Convergence, finalized ancestry, participant health, and typed evidence verification passed. The clean baseline result remains recorded separately in [ORPHAN_RECOVERY_BASELINE.md](ORPHAN_RECOVERY_BASELINE.md). |
 | A2–A4 — `Explicit interactions isolate the selected request across multiple providers and requesters` | Verified by reported real-node run | Two providers and two requesters participate in separately declared selected and control interactions. The selected request is faulted and recovers; the independent control request completes normally. This demonstrates isolation for that topology, not all provider/requester topologies or every same-peer request collision. |
 
 ## Shared contracts established by the framework
@@ -45,14 +48,14 @@ evidence that an event did not occur.
 
 | Case | Status | Coverage boundary |
 | --- | --- | --- |
-| Selected F0 request expires after partial progress and recovers under F1 | Verified for IBD; orphan recovery previously passed with the extracted correction | WP1, WP2A, and A2–A4 cover IBD; WP2B covers normal runtime orphan ancestry recovery. Their lifecycle assertions remain distinct. |
+| Selected F0 request expires after partial progress and recovers under F1 | Verified for IBD; prior WP2B correction passed before rebase, current acceptance pending | WP1, WP2A, and A2–A4 cover IBD; WP2B exercises normal runtime orphan ancestry recovery. Their lifecycle assertions remain distinct. |
 | Another concurrent request completes normally while the selected request is held | Verified for the declared scenarios | WP2A uses one provider and two requesters; A2–A4 uses two provider/requester interactions. Neither proves all simultaneous expiry patterns. |
-| Successful old-era response service during transition grace | Not yet tested | Existing regressions keep the selected F0 request unfinished through grace and cancel it at expiry; they do not establish successful F0 completion during grace. |
+| Successful old-era response service during transition grace | Verified by focused test | The orphan downloader completes successfully during grace without scheduling a replacement. This focused state-machine test does not establish a real-node successful-grace topology. |
 | Interruption before the first response block | Not yet tested | WP1 and WP2A preserve one response before the hold; WP2B preserves multiple blocks. No regression establishes the zero-progress interruption case. |
 | Same-peer competing requests with different observable contexts, end to end | Partially covered | Focused selector/verifier tests distinguish contexts and reject identical-context ambiguity. Existing real-node scenarios demonstrate peer-targeted selection and competing traffic, but not every same-peer request competition topology. |
 | Identical observable requests distinguished by an external/global request identity | Not supported | The wire protocol provides no such identity in this framework. Identical candidates fail closed instead of relying on arrival order or inventing a cross-node ID. |
-| IBD work queued under F0 but first polled after both nodes rotate | Verified by a reported pre-rebase run; not rerun on the refreshed baseline | The prior run observed F0 opening failure, autonomous F1 IBD work, completion, convergence, finalized ancestry and health. That result does not establish behavior on the current rebased baseline. See [WP2C_BASELINE.md](WP2C_BASELINE.md). |
-| Runtime orphan work queued under F0 but first polled after both nodes rotate | RED on the refreshed baseline and earlier extracted baseline | The refreshed run proves queue insertion before rotation, both F1 rotations before release, first poll of the retained F0 protocol, actual unsupported-protocol refusal and delivery to `Requesting`; no F1 replacement appeared during 180 seconds. See [ORPHAN_RECOVERY_BASELINE.md](ORPHAN_RECOVERY_BASELINE.md). |
+| IBD work queued under F0 but first polled after both nodes rotate | Verified by post-rebase corrected real-node run | The scenario proves queueing before rotation, both F1 rotations before first poll, an actual unsupported-protocol failure on the captured F0 future, delivery to IBD, automatic F1 replacement and IBD completion. Canonical convergence and both-node health passed; see [WP2C_BASELINE.md](WP2C_BASELINE.md). |
+| Runtime orphan work queued under F0 but first polled after both nodes rotate | RED after the WP2B correction | The scenario proves queue insertion before rotation, both F1 rotations before release, first poll of the retained F0 protocol, actual unsupported-protocol refusal and delivery to `Requesting`; no F1 replacement appeared during 180 seconds. The orphan is lost when request-start failure transitions the downloader to `Idle`. WP2B covers established-stream interruption, not request-establishment failure; see [ORPHAN_RECOVERY_BASELINE.md](ORPHAN_RECOVERY_BASELINE.md). |
 | Outstanding `GetTip` request crosses expiry and recovers | Not yet tested | No scenario exercises this request lifecycle. |
 | New F0 request rejection after rotation | Outside this experiment | Tracked separately by issue [#3854](https://github.com/logos-blockchain/logos-blockchain/issues/3854); do not infer it from these recovery cases. |
 | Clock-skew-specific transition behavior | Outside this experiment | Tracked separately by issue [#3869](https://github.com/logos-blockchain/logos-blockchain/issues/3869); synchronized test runs do not establish it. |

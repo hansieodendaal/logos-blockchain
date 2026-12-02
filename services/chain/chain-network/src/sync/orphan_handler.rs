@@ -9,9 +9,9 @@ use std::{
 use futures::{Stream, StreamExt as _};
 use lb_core::header::HeaderId;
 use lb_cryptarchia_engine::Era;
-use lb_cryptarchia_sync::AdditionalBlocks;
 #[cfg(feature = "testing-era-boundaries")]
 use lb_cryptarchia_sync::observation::{self, Observation};
+use lb_cryptarchia_sync::{AdditionalBlocks, ChainSyncError};
 use overwatch::DynError;
 use tracing::{debug, error, warn};
 
@@ -31,7 +31,7 @@ pub enum DownloaderState<Block> {
     /// Starting a new download (pending network request)
     Requesting(PendingNetworkRequest<Block>),
     /// Actively streaming blocks from the network
-    Downloading(ActiveDownload<Block>),
+    Downloading(Box<ActiveDownload<Block>>),
 }
 
 /// Fetches blocks for orphan blocks by requesting their ancestors from the
@@ -89,24 +89,40 @@ impl OrphanInfo {
 }
 
 pub struct ActiveDownload<Block> {
-    #[cfg(feature = "testing-era-boundaries")]
     kind: DownloadKind,
     /// Original orphan information
     orphan_info: OrphanInfo,
-    /// Last block ID received (used to continue fetching)
-    last_block_id: Option<HeaderId>,
+    /// Last block accepted by the processor and safe to use for continuation.
+    last_applied_block_id: Option<HeaderId>,
+    /// Latest yielded block awaiting the caller's processing result.
+    last_received_block_id: Option<HeaderId>,
     /// Active stream of blocks from the network
     block_stream: Option<BoxedStream<Result<(HeaderId, Block), DynError>>>,
     /// Total number of blocks received for this orphan
     total_blocks_received: usize,
     /// Time when the current orphan download attempt started.
     download_started_at: Instant,
+    transition: Option<DownloadTransition>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DownloadKind {
     InitialBlockDownload,
     RuntimeOrphan,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DownloadTransition {
+    ended_era: Era,
+    phase: DownloadTransitionPhase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DownloadTransitionPhase {
+    Grace,
+    Interrupted,
+    Expired,
+    Ready,
 }
 
 impl<Block> ActiveDownload<Block> {
@@ -116,22 +132,78 @@ impl<Block> ActiveDownload<Block> {
         block_stream: BoxedStream<Result<(HeaderId, Block), DynError>>,
         download_started_at: Instant,
     ) -> Self {
-        #[cfg(not(feature = "testing-era-boundaries"))]
-        let _ = kind;
         Self {
-            #[cfg(feature = "testing-era-boundaries")]
             kind,
             orphan_info,
-            last_block_id: None,
+            last_applied_block_id: None,
+            last_received_block_id: None,
             block_stream: Some(block_stream),
             total_blocks_received: 0,
             download_started_at,
+            transition: None,
         }
     }
 
     const fn orphan_block_id(&self) -> HeaderId {
         self.orphan_info.orphan_id
     }
+
+    fn enter_era(&mut self, era: Era) -> bool {
+        let Some(ended_era) = era.checked_sub(1) else {
+            return false;
+        };
+        let Some(transition) = &mut self.transition else {
+            self.transition = Some(DownloadTransition {
+                ended_era,
+                phase: DownloadTransitionPhase::Grace,
+            });
+            return false;
+        };
+
+        // Starting another era implicitly retires the previous old-era
+        // protocol. Its expiry notification can be delayed or absent.
+        transition.phase = match transition.phase {
+            DownloadTransitionPhase::Grace => DownloadTransitionPhase::Expired,
+            DownloadTransitionPhase::Interrupted => DownloadTransitionPhase::Ready,
+            DownloadTransitionPhase::Expired | DownloadTransitionPhase::Ready => transition.phase,
+        };
+        transition.phase == DownloadTransitionPhase::Ready
+    }
+
+    fn complete_era_transition(&mut self, ended_era: Era) -> bool {
+        let Some(transition) = &mut self.transition else {
+            return false;
+        };
+        if transition.ended_era != ended_era {
+            return false;
+        }
+        transition.phase = match transition.phase {
+            DownloadTransitionPhase::Grace => DownloadTransitionPhase::Expired,
+            DownloadTransitionPhase::Interrupted => DownloadTransitionPhase::Ready,
+            DownloadTransitionPhase::Expired | DownloadTransitionPhase::Ready => transition.phase,
+        };
+        transition.phase == DownloadTransitionPhase::Ready
+    }
+
+    const fn record_stream_interruption(&mut self) -> bool {
+        let Some(transition) = &mut self.transition else {
+            return false;
+        };
+        transition.phase = match transition.phase {
+            DownloadTransitionPhase::Grace => DownloadTransitionPhase::Interrupted,
+            DownloadTransitionPhase::Expired => DownloadTransitionPhase::Ready,
+            DownloadTransitionPhase::Interrupted | DownloadTransitionPhase::Ready => {
+                transition.phase
+            }
+        };
+        true
+    }
+}
+
+fn is_eligible_transition_interruption(error: &DynError) -> bool {
+    error
+        .downcast_ref::<ChainSyncError>()
+        .is_some_and(ChainSyncError::is_unexpected_response_eof)
 }
 
 impl<NetAdapter, RuntimeServiceId> OrphanBlocksDownloader<NetAdapter, RuntimeServiceId>
@@ -154,6 +226,7 @@ where
     }
 
     /// Creates the long-lived downloader used after initial block download.
+    /// It can retain and resume an active orphan request after era expiry.
     pub fn new_for_runtime_orphans(
         network_adapter: NetAdapter,
         max_pending_orphans: NonZeroUsize,
@@ -187,12 +260,26 @@ where
 
     pub async fn rotate_era(&mut self, era: Era) {
         self.network_adapter.rotate_era(era).await;
+        if let DownloaderState::Downloading(download) = &mut self.state
+            && download.kind == DownloadKind::RuntimeOrphan
+            && download.enter_era(era)
+            && let Some(waker) = &self.waker
+        {
+            waker.wake_by_ref();
+        }
     }
 
     pub async fn complete_era_transition(&mut self, ended_era: Era) {
         self.network_adapter
             .complete_era_transition(ended_era)
             .await;
+        if let DownloaderState::Downloading(download) = &mut self.state
+            && download.kind == DownloadKind::RuntimeOrphan
+            && download.complete_era_transition(ended_era)
+            && let Some(waker) = &self.waker
+        {
+            waker.wake_by_ref();
+        }
     }
 
     /// Marks a block as rejected so the orphan pipeline will refuse to
@@ -401,24 +488,54 @@ where
         }
     }
 
+    /// Records that a received block was accepted by the chain processor.
+    /// Only applied or already-applied blocks may be used as continuation
+    /// context for a later request.
+    pub const fn mark_last_block_applied(&mut self) {
+        if let DownloaderState::Downloading(download) = &mut self.state
+            && let Some(block_id) = download.last_received_block_id.take()
+        {
+            download.last_applied_block_id = Some(block_id);
+        }
+    }
+
     pub fn should_poll(&self) -> bool {
         !self.pending_orphans_queue.is_empty() || !matches!(self.state, DownloaderState::Idle)
     }
 
     fn get_next_stream_input(&mut self) -> Option<(OrphanInfo, AdditionalBlocks)> {
-        if let DownloaderState::Downloading(ActiveDownload {
-            orphan_info,
-            last_block_id: Some(last_block_id),
-            ..
-        }) = &mut self.state
+        if let DownloaderState::Downloading(download) = &mut self.state
+            && let Some(last_block_id) = download.last_applied_block_id
         {
-            let orphan_info = orphan_info.clone();
-            let last_block_id = *last_block_id;
+            let orphan_info = download.orphan_info.clone();
             return Some((orphan_info, AdditionalBlocks::from(last_block_id)));
         }
 
         self.dequeue_next_orphan()
             .map(|orphan_info| (orphan_info, AdditionalBlocks::empty()))
+    }
+
+    fn take_expired_retry(&mut self) -> Option<(OrphanInfo, AdditionalBlocks, Instant, usize)> {
+        let DownloaderState::Downloading(download) = &mut self.state else {
+            return None;
+        };
+        if download.kind != DownloadKind::RuntimeOrphan
+            || !download
+                .transition
+                .is_some_and(|transition| transition.phase == DownloadTransitionPhase::Ready)
+        {
+            return None;
+        }
+
+        let known_blocks = download
+            .last_applied_block_id
+            .map_or_else(AdditionalBlocks::empty, AdditionalBlocks::from);
+        Some((
+            download.orphan_info.clone(),
+            known_blocks,
+            download.download_started_at,
+            download.total_blocks_received,
+        ))
     }
 }
 
@@ -440,6 +557,32 @@ where
     )]
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.waker = Some(cx.waker().clone());
+
+        if let Some((orphan_info, known_blocks, download_started_at, blocks_received)) =
+            self.take_expired_retry()
+        {
+            #[cfg(feature = "testing-era-boundaries")]
+            if observation::node_journal_is_active() {
+                observation::emit(Observation::OrphanDownloadRecoveryScheduled {
+                    orphan_id: orphan_info.orphan_id,
+                    missing_parent: orphan_info.parent_id,
+                    known_block: known_blocks.iter().next().copied(),
+                    blocks_received: u64::try_from(blocks_received).expect("block count fits u64"),
+                });
+            }
+            #[cfg(not(feature = "testing-era-boundaries"))]
+            let _ = blocks_received;
+            let request_blocks_stream = Self::request_blocks_stream(
+                self.network_adapter.clone(),
+                orphan_info,
+                known_blocks,
+                download_started_at,
+                self.kind,
+            );
+            self.state = DownloaderState::Requesting(Box::pin(request_blocks_stream));
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
 
         match &mut self.state {
             DownloaderState::Idle => {
@@ -498,7 +641,7 @@ where
                         target_block = ?download.orphan_info.orphan_id,
                         "era-boundary experiment observed entry into the {event_name} state"
                     );
-                    self.state = DownloaderState::Downloading(download);
+                    self.state = DownloaderState::Downloading(Box::new(download));
 
                     cx.waker().wake_by_ref();
                     Poll::Pending
@@ -514,13 +657,20 @@ where
             },
             DownloaderState::Downloading(download) => {
                 let Some(block_stream) = download.block_stream.as_mut() else {
+                    if download.kind == DownloadKind::RuntimeOrphan
+                        && download.transition.is_some_and(|transition| {
+                            transition.phase == DownloadTransitionPhase::Interrupted
+                        })
+                    {
+                        return Poll::Pending;
+                    }
                     self.state = DownloaderState::Idle;
                     return Poll::Pending;
                 };
 
                 match block_stream.poll_next_unpin(cx) {
                     Poll::Ready(Some(Ok((block_id, block)))) => {
-                        download.last_block_id = Some(block_id);
+                        download.last_received_block_id = Some(block_id);
                         download.total_blocks_received = download
                             .total_blocks_received
                             .checked_add(1)
@@ -616,8 +766,20 @@ where
                             "era-boundary experiment observed the {event_name} path handling a stream error"
                         );
 
-                        self.state = DownloaderState::Idle;
                         metrics::orphan_blocks_fetch_failed_total();
+                        if download.kind == DownloadKind::RuntimeOrphan
+                            && is_eligible_transition_interruption(&e)
+                            && download.record_stream_interruption()
+                        {
+                            download.block_stream = None;
+                            if download.transition.is_some_and(|transition| {
+                                transition.phase == DownloadTransitionPhase::Ready
+                            }) {
+                                cx.waker().wake_by_ref();
+                            }
+                        } else {
+                            self.state = DownloaderState::Idle;
+                        }
 
                         cx.waker().wake_by_ref();
                         Poll::Pending
@@ -625,7 +787,7 @@ where
                     Poll::Ready(None) => {
                         download.block_stream = None;
 
-                        if let Some(last_block_id) = download.last_block_id {
+                        if let Some(last_block_id) = download.last_applied_block_id {
                             let orphan_info = download.orphan_info.clone();
                             let known_blocks = AdditionalBlocks::from(last_block_id);
                             let download_started_at = download.download_started_at;
@@ -699,7 +861,8 @@ mod tests {
     };
 
     use futures::stream;
-    use lb_cryptarchia_sync::TipResponse;
+    use lb_cryptarchia_sync::{ChainSyncErrorKind, TipResponse};
+    use lb_libp2p::PeerId;
     use lb_network_service::{
         backends::mock::Mock,
         message::{BackendNetworkMsg, ChainSyncEvent},
@@ -710,7 +873,29 @@ mod tests {
     use super::*;
 
     type TestBlock = HeaderId;
-    type OrphanResults = Vec<Result<TestBlock, String>>;
+    type OrphanResults = Vec<Result<TestBlock, TestStreamError>>;
+
+    #[derive(Clone, Debug, thiserror::Error)]
+    enum TestStreamError {
+        #[error("{0}")]
+        Message(String),
+        #[error("unexpected end of response stream")]
+        UnexpectedEof,
+    }
+
+    impl TestStreamError {
+        fn into_dyn_error(self) -> DynError {
+            match self {
+                Self::Message(message) => Box::new(std::io::Error::other(message)),
+                Self::UnexpectedEof => Box::new(ChainSyncError::new(
+                    PeerId::random(),
+                    ChainSyncErrorKind::IoError(std::io::Error::from(
+                        std::io::ErrorKind::UnexpectedEof,
+                    )),
+                )),
+            }
+        }
+    }
 
     fn create_downloader() -> OrphanBlocksDownloader<MockNetworkAdapter, usize> {
         let network = MockNetworkAdapter::new();
@@ -748,42 +933,44 @@ mod tests {
     }
 
     trait IntoBlockResult {
-        fn into_block_result(self, chain: &[TestBlock]) -> Vec<Result<TestBlock, String>>;
+        fn into_block_result(self, chain: &[TestBlock]) -> OrphanResults;
     }
 
     impl IntoBlockResult for Vec<usize> {
-        fn into_block_result(self, chain: &[TestBlock]) -> Vec<Result<TestBlock, String>> {
+        fn into_block_result(self, chain: &[TestBlock]) -> OrphanResults {
             self.iter().map(|&i| Ok(chain[i])).collect()
         }
     }
 
     impl IntoBlockResult for Vec<Result<TestBlock, String>> {
-        fn into_block_result(self, _chain: &[TestBlock]) -> Vec<Result<TestBlock, String>> {
-            self
+        fn into_block_result(self, _chain: &[TestBlock]) -> OrphanResults {
+            self.into_iter()
+                .map(|result| result.map_err(TestStreamError::Message))
+                .collect()
         }
     }
 
     impl IntoBlockResult for &[usize] {
-        fn into_block_result(self, chain: &[TestBlock]) -> Vec<Result<TestBlock, String>> {
+        fn into_block_result(self, chain: &[TestBlock]) -> OrphanResults {
             self.iter().map(|&i| Ok(chain[i])).collect()
         }
     }
 
     /// Collects up to `expected_count` blocks from `stream`, stopping early if
     /// the stream ends or 100ms pass.
-    async fn collect_next_blocks<S>(
-        stream: &mut Pin<&mut S>,
+    async fn collect_next_blocks(
+        stream: &mut Pin<&mut OrphanBlocksDownloader<MockNetworkAdapter, usize>>,
         expected_count: usize,
-    ) -> Vec<TestBlock>
-    where
-        S: Stream<Item = TestBlock> + Unpin,
-    {
+    ) -> Vec<TestBlock> {
         let mut blocks = Vec::new();
 
         match timeout(Duration::from_millis(100), async {
             for _ in 0..expected_count {
                 match stream.next().await {
-                    Some(block) => blocks.push(block),
+                    Some(block) => {
+                        stream.as_mut().get_mut().mark_last_block_applied();
+                        blocks.push(block);
+                    }
                     None => break,
                 }
             }
@@ -832,7 +1019,7 @@ mod tests {
             self,
             orphan_id: HeaderId,
             known_block: Option<HeaderId>,
-            responses: Vec<Result<TestBlock, String>>,
+            responses: OrphanResults,
         ) -> Self {
             let key = ResponseKey {
                 orphan_id,
@@ -915,7 +1102,11 @@ mod tests {
                 || Err("No response for this request".into()),
                 |blocks| {
                     let stream = stream::iter(blocks)
-                        .map(|result| result.map(|block| (block, block)).map_err(Into::into))
+                        .map(|result| {
+                            result
+                                .map(|block| (block, block))
+                                .map_err(TestStreamError::into_dyn_error)
+                        })
                         .boxed();
                     Ok(Box::new(stream) as BoxedStream<Result<(HeaderId, Self::Block), DynError>>)
                 },
@@ -1532,5 +1723,423 @@ mod tests {
         assert_eq!(requests[0].lib, TEST_LIB.into());
         assert!(requests[0].additional_blocks.is_empty());
         drop(requests);
+    }
+
+    #[tokio::test]
+    async fn runtime_orphan_download_resumes_after_expiry_from_last_valid_block() {
+        let chain = create_chain(4);
+        let parent = chain[2];
+        let orphan = chain[3];
+        let network = MockNetworkAdapter::new()
+            .with_stream(
+                orphan,
+                None,
+                vec![Ok(parent), Err(TestStreamError::UnexpectedEof)],
+            )
+            .with_stream(orphan, Some(parent), vec![Ok(orphan)]);
+        let requests = Arc::clone(&network.requests);
+        let mut downloader = OrphanBlocksDownloader::<_, usize>::new_for_runtime_orphans(
+            network,
+            ORPHAN_CACHE_SIZE,
+            REJECTED_CACHE_SIZE,
+        );
+        downloader
+            .enqueue_orphan(orphan, Some(parent), TEST_TIP.into(), TEST_LIB.into())
+            .unwrap();
+        let mut downloader = pin::pin!(downloader);
+
+        let first = collect_next_blocks(&mut downloader, 1).await;
+        assert_eq!(first, [parent]);
+
+        downloader.as_mut().get_mut().rotate_era(Era::new(1)).await;
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(downloader.as_mut().poll_next(&mut cx).is_pending());
+        downloader
+            .as_mut()
+            .get_mut()
+            .complete_era_transition(Era::new(0))
+            .await;
+
+        let resumed = collect_next_blocks(&mut downloader, 1).await;
+        assert_eq!(resumed, [orphan]);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].target, orphan);
+        assert!(requests[0].additional_blocks.is_empty());
+        assert_eq!(requests[1].target, orphan);
+        assert_eq!(
+            requests[1].additional_blocks,
+            AdditionalBlocks::from(parent)
+        );
+        assert_eq!(requests[1].local_tip, TEST_TIP.into());
+        assert_eq!(requests[1].lib, TEST_LIB.into());
+    }
+
+    #[tokio::test]
+    async fn rejected_received_block_is_not_used_as_transition_continuation() {
+        let chain = create_chain(5);
+        let parent = chain[2];
+        let rejected = chain[3];
+        let orphan = chain[4];
+        let network = MockNetworkAdapter::new()
+            .with_stream(
+                orphan,
+                None,
+                vec![
+                    Ok(parent),
+                    Ok(rejected),
+                    Err(TestStreamError::UnexpectedEof),
+                ],
+            )
+            .with_stream(orphan, Some(parent), vec![Ok(orphan)]);
+        let requests = Arc::clone(&network.requests);
+        let mut downloader = OrphanBlocksDownloader::<_, usize>::new_for_runtime_orphans(
+            network,
+            ORPHAN_CACHE_SIZE,
+            REJECTED_CACHE_SIZE,
+        );
+        downloader
+            .enqueue_orphan(orphan, Some(parent), TEST_TIP.into(), TEST_LIB.into())
+            .unwrap();
+        let mut downloader = pin::pin!(downloader);
+
+        assert_eq!(collect_next_blocks(&mut downloader, 1).await, [parent]);
+        assert_eq!(downloader.next().await, Some(rejected));
+        downloader
+            .as_mut()
+            .get_mut()
+            .insert_rejected_block(rejected);
+
+        downloader.as_mut().get_mut().rotate_era(Era::new(1)).await;
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(downloader.as_mut().poll_next(&mut cx).is_pending());
+        downloader
+            .as_mut()
+            .get_mut()
+            .complete_era_transition(Era::new(0))
+            .await;
+
+        assert_eq!(collect_next_blocks(&mut downloader, 1).await, [orphan]);
+        assert_eq!(
+            requests.lock().unwrap()[1].additional_blocks,
+            AdditionalBlocks::from(parent)
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_orphan_download_resumes_when_expiry_precedes_stream_error() {
+        let chain = create_chain(4);
+        let parent = chain[2];
+        let orphan = chain[3];
+        let network = MockNetworkAdapter::new()
+            .with_stream(
+                orphan,
+                None,
+                vec![Ok(parent), Err(TestStreamError::UnexpectedEof)],
+            )
+            .with_stream(orphan, Some(parent), vec![Ok(orphan)]);
+        let requests = Arc::clone(&network.requests);
+        let mut downloader = OrphanBlocksDownloader::<_, usize>::new_for_runtime_orphans(
+            network,
+            ORPHAN_CACHE_SIZE,
+            REJECTED_CACHE_SIZE,
+        );
+        downloader
+            .enqueue_orphan(orphan, Some(parent), TEST_TIP.into(), TEST_LIB.into())
+            .unwrap();
+        let mut downloader = pin::pin!(downloader);
+
+        assert_eq!(collect_next_blocks(&mut downloader, 1).await, [parent]);
+        downloader.as_mut().get_mut().rotate_era(Era::new(1)).await;
+        downloader
+            .as_mut()
+            .get_mut()
+            .complete_era_transition(Era::new(0))
+            .await;
+
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(downloader.as_mut().poll_next(&mut cx).is_pending());
+        assert!(matches!(
+            downloader.as_mut().get_mut().state,
+            DownloaderState::Downloading(_)
+        ));
+        assert_eq!(collect_next_blocks(&mut downloader, 1).await, [orphan]);
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].additional_blocks,
+            AdditionalBlocks::from(parent)
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_orphan_download_finishes_successfully_during_transition_grace() {
+        let chain = create_chain(4);
+        let parent = chain[2];
+        let orphan = chain[3];
+        let network =
+            MockNetworkAdapter::new().with_stream(orphan, None, vec![Ok(parent), Ok(orphan)]);
+        let requests = Arc::clone(&network.requests);
+        let mut downloader = OrphanBlocksDownloader::<_, usize>::new_for_runtime_orphans(
+            network,
+            ORPHAN_CACHE_SIZE,
+            REJECTED_CACHE_SIZE,
+        );
+        downloader
+            .enqueue_orphan(orphan, Some(parent), TEST_TIP.into(), TEST_LIB.into())
+            .unwrap();
+        let mut downloader = pin::pin!(downloader);
+
+        assert_eq!(collect_next_blocks(&mut downloader, 1).await, [parent]);
+        downloader.as_mut().get_mut().rotate_era(Era::new(1)).await;
+        assert_eq!(collect_next_blocks(&mut downloader, 1).await, [orphan]);
+        downloader
+            .as_mut()
+            .get_mut()
+            .complete_era_transition(Era::new(0))
+            .await;
+
+        assert!(matches!(
+            downloader.as_mut().get_mut().state,
+            DownloaderState::Idle
+        ));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn unrelated_runtime_orphan_error_during_transition_keeps_existing_failure_behavior() {
+        let chain = create_chain(4);
+        let orphan = chain[3];
+        let network = MockNetworkAdapter::new().with_stream(
+            orphan,
+            None,
+            vec![Err(TestStreamError::Message(
+                "unrelated response failure".to_owned(),
+            ))],
+        );
+        let requests = Arc::clone(&network.requests);
+        let mut downloader = OrphanBlocksDownloader::<_, usize>::new_for_runtime_orphans(
+            network,
+            ORPHAN_CACHE_SIZE,
+            REJECTED_CACHE_SIZE,
+        );
+        downloader
+            .enqueue_orphan(orphan, None, TEST_TIP.into(), TEST_LIB.into())
+            .unwrap();
+        let mut downloader = pin::pin!(downloader);
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+
+        downloader.as_mut().get_mut().rotate_era(Era::new(1)).await;
+        downloader
+            .as_mut()
+            .get_mut()
+            .complete_era_transition(Era::new(0))
+            .await;
+
+        for _ in 0..3 {
+            assert!(downloader.as_mut().poll_next(&mut cx).is_pending());
+        }
+        assert!(matches!(
+            downloader.as_mut().get_mut().state,
+            DownloaderState::Idle
+        ));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert!(!downloader.as_mut().get_mut().should_poll());
+    }
+
+    #[tokio::test]
+    async fn explicitly_cancelled_runtime_orphan_is_not_resumed_after_expiry() {
+        let chain = create_chain(4);
+        let parent = chain[2];
+        let orphan = chain[3];
+        let network = MockNetworkAdapter::new().with_stream(
+            orphan,
+            None,
+            vec![
+                Ok(parent),
+                Err(TestStreamError::Message("cancelled by caller".to_owned())),
+            ],
+        );
+        let requests = Arc::clone(&network.requests);
+        let mut downloader = OrphanBlocksDownloader::<_, usize>::new_for_runtime_orphans(
+            network,
+            ORPHAN_CACHE_SIZE,
+            REJECTED_CACHE_SIZE,
+        );
+        downloader
+            .enqueue_orphan(orphan, Some(parent), TEST_TIP.into(), TEST_LIB.into())
+            .unwrap();
+        let mut downloader = pin::pin!(downloader);
+
+        assert_eq!(collect_next_blocks(&mut downloader, 1).await, [parent]);
+        downloader.as_mut().get_mut().rotate_era(Era::new(1)).await;
+        downloader.as_mut().get_mut().cancel_active_download();
+        downloader
+            .as_mut()
+            .get_mut()
+            .complete_era_transition(Era::new(0))
+            .await;
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(downloader.as_mut().poll_next(&mut cx).is_pending());
+
+        assert!(matches!(
+            downloader.as_mut().get_mut().state,
+            DownloaderState::Idle
+        ));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert!(!downloader.as_mut().get_mut().should_poll());
+    }
+
+    #[tokio::test]
+    async fn failed_transition_replacement_is_attempted_only_once() {
+        let chain = create_chain(4);
+        let parent = chain[2];
+        let orphan = chain[3];
+        let network = MockNetworkAdapter::new().with_stream(
+            orphan,
+            None,
+            vec![Ok(parent), Err(TestStreamError::UnexpectedEof)],
+        );
+        let requests = Arc::clone(&network.requests);
+        let mut downloader = OrphanBlocksDownloader::<_, usize>::new_for_runtime_orphans(
+            network,
+            ORPHAN_CACHE_SIZE,
+            REJECTED_CACHE_SIZE,
+        );
+        downloader
+            .enqueue_orphan(orphan, Some(parent), TEST_TIP.into(), TEST_LIB.into())
+            .unwrap();
+        let mut downloader = pin::pin!(downloader);
+
+        assert_eq!(collect_next_blocks(&mut downloader, 1).await, [parent]);
+        downloader.as_mut().get_mut().rotate_era(Era::new(1)).await;
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(downloader.as_mut().poll_next(&mut cx).is_pending());
+        downloader
+            .as_mut()
+            .get_mut()
+            .complete_era_transition(Era::new(0))
+            .await;
+        assert!(downloader.as_mut().poll_next(&mut cx).is_pending());
+        assert!(matches!(
+            downloader.as_mut().get_mut().state,
+            DownloaderState::Requesting(_)
+        ));
+        assert!(downloader.as_mut().poll_next(&mut cx).is_pending());
+        assert!(matches!(
+            downloader.as_mut().get_mut().state,
+            DownloaderState::Idle
+        ));
+        assert!(downloader.as_mut().poll_next(&mut cx).is_pending());
+
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert!(!downloader.as_mut().get_mut().should_poll());
+    }
+
+    #[tokio::test]
+    async fn runtime_orphan_recovery_tracks_each_subsequent_era_transition() {
+        let chain = create_chain(5);
+        let parent = chain[2];
+        let intermediate = chain[3];
+        let orphan = chain[4];
+        let network = MockNetworkAdapter::new()
+            .with_stream(
+                orphan,
+                None,
+                vec![Ok(parent), Err(TestStreamError::UnexpectedEof)],
+            )
+            .with_stream(
+                orphan,
+                Some(parent),
+                vec![Ok(intermediate), Err(TestStreamError::UnexpectedEof)],
+            )
+            .with_stream(orphan, Some(intermediate), vec![Ok(orphan)]);
+        let requests = Arc::clone(&network.requests);
+        let mut downloader = OrphanBlocksDownloader::<_, usize>::new_for_runtime_orphans(
+            network,
+            ORPHAN_CACHE_SIZE,
+            REJECTED_CACHE_SIZE,
+        );
+        downloader
+            .enqueue_orphan(orphan, Some(parent), TEST_TIP.into(), TEST_LIB.into())
+            .unwrap();
+        let mut downloader = pin::pin!(downloader);
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+
+        assert_eq!(collect_next_blocks(&mut downloader, 1).await, [parent]);
+        downloader.as_mut().get_mut().rotate_era(Era::new(1)).await;
+        assert!(downloader.as_mut().poll_next(&mut cx).is_pending());
+        downloader
+            .as_mut()
+            .get_mut()
+            .complete_era_transition(Era::new(0))
+            .await;
+        assert_eq!(
+            collect_next_blocks(&mut downloader, 1).await,
+            [intermediate]
+        );
+
+        downloader.as_mut().get_mut().rotate_era(Era::new(2)).await;
+        assert!(downloader.as_mut().poll_next(&mut cx).is_pending());
+        downloader.as_mut().get_mut().rotate_era(Era::new(3)).await;
+        assert_eq!(collect_next_blocks(&mut downloader, 1).await, [orphan]);
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].additional_blocks.is_empty());
+        assert_eq!(
+            requests[1].additional_blocks,
+            AdditionalBlocks::from(parent)
+        );
+        assert_eq!(
+            requests[2].additional_blocks,
+            AdditionalBlocks::from(intermediate)
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_orphan_recovery_handles_implicit_expiry_on_a_later_rotation() {
+        let chain = create_chain(4);
+        let parent = chain[2];
+        let orphan = chain[3];
+        let network = MockNetworkAdapter::new()
+            .with_stream(
+                orphan,
+                None,
+                vec![Ok(parent), Err(TestStreamError::UnexpectedEof)],
+            )
+            .with_stream(orphan, Some(parent), vec![Ok(orphan)]);
+        let requests = Arc::clone(&network.requests);
+        let mut downloader = OrphanBlocksDownloader::<_, usize>::new_for_runtime_orphans(
+            network,
+            ORPHAN_CACHE_SIZE,
+            REJECTED_CACHE_SIZE,
+        );
+        downloader
+            .enqueue_orphan(orphan, Some(parent), TEST_TIP.into(), TEST_LIB.into())
+            .unwrap();
+        let mut downloader = pin::pin!(downloader);
+
+        assert_eq!(collect_next_blocks(&mut downloader, 1).await, [parent]);
+        downloader.as_mut().get_mut().rotate_era(Era::new(1)).await;
+        downloader.as_mut().get_mut().rotate_era(Era::new(2)).await;
+
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(downloader.as_mut().poll_next(&mut cx).is_pending());
+        assert!(downloader.as_mut().poll_next(&mut cx).is_pending());
+        assert!(matches!(
+            downloader.as_mut().get_mut().state,
+            DownloaderState::Requesting(_)
+        ));
+        assert_eq!(collect_next_blocks(&mut downloader, 1).await, [orphan]);
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].additional_blocks.is_empty());
+        assert_eq!(
+            requests[1].additional_blocks,
+            AdditionalBlocks::from(parent)
+        );
     }
 }
