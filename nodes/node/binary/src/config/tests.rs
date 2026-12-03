@@ -9,6 +9,8 @@ use lb_key_management_system_service::keys::{Key, ZkKey, ZkPublicKey};
 use lb_services_utils::overwatch::RecoveryData;
 use lb_tracing::logging::local::TextKind;
 use lb_utils::yaml::{OnUnknownKeys, deserialize_from_value, deserialize_value_at_path};
+use lb_wallet_service::{LeadershipCredentials, LeadershipKeyIds};
+use serde_yaml::{from_str as yaml_from_str, to_string as yaml_to_string};
 use tracing::Level;
 
 use crate::{
@@ -56,6 +58,26 @@ const BLEND_RECOVERY_MARKER: &[u8] = b"recovery/test/blend";
 const MEMPOOL_RECOVERY_MARKER: &[u8] = b"recovery/test/mempool";
 const SDP_RECOVERY_MARKER: &[u8] = b"recovery/test/sdp";
 const WALLET_RECOVERY_MARKER: &[u8] = b"recovery/test/wallet";
+
+#[test]
+fn leadership_credentials_round_trip_in_wallet_configuration() {
+    let mut config = WalletConfig::with_required_values(WalletRequiredValues {
+        voucher_master_key_id: "master".into(),
+    });
+    assert_eq!(config.leadership_keys, Vec::new());
+    config.leadership_keys.push(LeadershipCredentials {
+        nullifier_public_key: ZkKey::new(1u64.into()).to_public_key(),
+        staking_public_key: ZkKey::new(2u64.into()).to_public_key(),
+        key_ids: LeadershipKeyIds {
+            nullifier: "raw-nf".into(),
+            staking: "stake".into(),
+        },
+    });
+    let encoded = yaml_to_string(&config).unwrap();
+    let restored: WalletConfig = yaml_from_str(&encoded).unwrap();
+    assert_eq!(restored.leadership_keys, config.leadership_keys);
+    assert_eq!(restored.voucher_master_key_id, "master");
+}
 
 fn recovery_data_fixture() -> RecoveryData {
     RecoveryData::new(HashMap::from([

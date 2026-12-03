@@ -1036,17 +1036,29 @@ impl<KeyId> Wallet<KeyId> {
     }
 
     pub fn apply_block(&mut self, block: &WalletBlock) -> Result<(), WalletError> {
+        if let Some(state) = self.prepare_block(block)? {
+            self.commit_block(block, state);
+        }
+        Ok(())
+    }
+
+    /// Prepare a transition without publishing it, so multiple wallet views can
+    /// advance atomically.
+    pub fn prepare_block(&self, block: &WalletBlock) -> Result<Option<WalletState>, WalletError> {
         if self.wallet_states.contains_key(&block.id) {
-            // Already processed this block
-            return Ok(());
+            return Ok(None);
         }
 
-        let block_wallet_state = self
+        let state = self
             .wallet_state_at(block.parent)?
             .apply_block(&self.known_notes, block)?;
-        self.wallet_states.insert(block.id, block_wallet_state);
+        Ok(Some(state))
+    }
+
+    /// Publish a previously prepared transition.
+    pub fn commit_block(&mut self, block: &WalletBlock, state: WalletState) {
+        self.wallet_states.insert(block.id, state);
         self.parents.insert(block.id, block.parent);
-        Ok(())
     }
 
     pub fn balance(

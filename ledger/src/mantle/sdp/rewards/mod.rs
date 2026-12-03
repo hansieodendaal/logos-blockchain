@@ -221,4 +221,30 @@ mod tests {
         };
         assert_eq!(paid, vec![note(10, 0, keys(10)), note(20, 1, keys(20))]);
     }
+
+    #[test]
+    fn delegated_declaration_reward_preserves_both_note_keys() {
+        use lb_core::sdp::DeclarationMessage;
+        use lb_key_management_system_keys::keys::kdf_public_key;
+
+        let mut message = DeclarationMessage::sample();
+        message.note_pk = kdf_public_key(&Fr::from(303u64));
+        message.note_stake_pk = kdf_public_key(&Fr::from(404u64));
+        let declaration = Declaration::new(Epoch::new(7), &message);
+        let reward = distribute_rewards(
+            HashMap::from([(declaration.zk_id, (1000, RewardKeys::from(&declaration)))]),
+            Epoch::new(7),
+            ServiceType::BlendNetwork,
+        );
+        let op_id = create_reward_op_id(Epoch::new(7), ServiceType::BlendNetwork);
+        let expected = Note {
+            stake_public_key: declaration.note_stake_pk,
+            ..Note::new(
+                1000,
+                derive_note_nonce(&op_id, 0, 1000, &declaration.note_pk),
+                declaration.note_pk,
+            )
+        };
+        assert_eq!(reward, vec![expected]);
+    }
 }

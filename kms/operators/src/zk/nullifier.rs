@@ -1,8 +1,16 @@
-use std::fmt::{Debug, Formatter};
+use std::{
+    fmt::{self, Debug, Formatter},
+    marker::PhantomData,
+};
 
-use lb_core::mantle::notes::{NoteCommitment, NoteNullifier, derive_note_nullifier};
+use async_trait::async_trait;
+use lb_core::mantle::{
+    Note,
+    notes::{NoteCommitment, NoteNullifier, derive_note_nullifier},
+};
+use lb_groth16::Fr;
 use lb_key_management_system_keys::keys::{
-    ZkKey, errors::KeyError, secured_key::SecureKeyOperator,
+    ZkKey, ZkRawKey, errors::KeyError, kdf_public_key, secured_key::SecureKeyOperator,
 };
 use lb_log_targets::kms;
 use tokio::sync::oneshot;
@@ -10,13 +18,71 @@ use tracing::debug;
 
 const LOG_TARGET: &str = kms::operators::ZK_NULLIFIER;
 
+/// Derives a note nullifier without granting transaction signing authority.
+pub struct DeriveLeadershipNullifier<K> {
+    note: Note,
+    result_channel: oneshot::Sender<NoteNullifier>,
+    key_type: PhantomData<fn() -> K>,
+}
+
+impl<K> Debug for DeriveLeadershipNullifier<K> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("DeriveLeadershipNullifier")
+    }
+}
+
+impl<K> DeriveLeadershipNullifier<K> {
+    #[must_use]
+    pub const fn new(note: Note, result_channel: oneshot::Sender<NoteNullifier>) -> Self {
+        Self {
+            note,
+            result_channel,
+            key_type: PhantomData,
+        }
+    }
+
+    fn derive(self, secret: Fr) -> Result<(), KeyError> {
+        if self.note.public_key != kdf_public_key(&secret) {
+            return Err(KeyError::UnsupportedKey(
+                "nullifier credential does not match the note".into(),
+            ));
+        }
+        if self
+            .result_channel
+            .send(derive_note_nullifier(&self.note.commitment(), &secret))
+            .is_err()
+        {
+            debug!(target: LOG_TARGET, "Failed to send leadership nullifier");
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl SecureKeyOperator for DeriveLeadershipNullifier<ZkKey> {
+    type Key = ZkKey;
+    type Error = KeyError;
+    async fn execute(self: Box<Self>, key: &ZkKey) -> Result<(), KeyError> {
+        self.derive(key.nullifier_key())
+    }
+}
+
+#[async_trait]
+impl SecureKeyOperator for DeriveLeadershipNullifier<ZkRawKey> {
+    type Key = ZkRawKey;
+    type Error = KeyError;
+    async fn execute(self: Box<Self>, key: &ZkRawKey) -> Result<(), KeyError> {
+        self.derive(*key.as_fr())
+    }
+}
+
 pub struct DeriveNullifier {
     commitment: NoteCommitment,
     result_channel: oneshot::Sender<NoteNullifier>,
 }
 
 impl Debug for DeriveNullifier {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "DeriveNullifier")
     }
 }
@@ -34,7 +100,7 @@ impl DeriveNullifier {
     }
 }
 
-#[async_trait::async_trait]
+#[async_trait]
 impl SecureKeyOperator for DeriveNullifier {
     type Key = ZkKey;
     type Error = KeyError;
@@ -56,7 +122,6 @@ impl SecureKeyOperator for DeriveNullifier {
 
 #[cfg(test)]
 mod tests {
-    use lb_groth16::Fr;
     use lb_key_management_system_keys::keys::secured_key::SecuredKey as _;
 
     use super::*;

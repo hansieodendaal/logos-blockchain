@@ -1,7 +1,7 @@
 use core::num::NonZeroU32;
 use std::{
-    collections::HashSet,
     fmt::{self, Display, Formatter},
+    slice::from_ref,
     time::Duration,
 };
 
@@ -36,7 +36,8 @@ use lb_core::{
 use lb_cryptarchia_engine::EpochConfig;
 use lb_groth16::{AdditiveGroup as _, CompressedGroth16Proof, Field as _};
 use lb_key_management_system_service::{
-    KMSService, keys::UnverifiedEd25519PublicKey, message::KMSMessage,
+    KMSService, backend::preload::PreloadBackendError, keys::UnverifiedEd25519PublicKey,
+    message::KMSMessage,
 };
 use lb_ledger::{
     config::{BlendPoWConfig, ModulusShift, PoWConfig, RewardPoWConfig},
@@ -397,6 +398,273 @@ async fn imported_note_waits_for_storage_before_becoming_known() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the regression covers durable import, cross-set spends and forks"
+)]
+async fn delegated_import_is_durable_and_never_becomes_spendable() {
+    let spending = ZkKey::new(Fr::from(7u64));
+    let nullifier = ZkRawKey::new(Fr::from(101u64));
+    let staking = ZkRawKey::new(Fr::from(202u64));
+    let note = Note {
+        value: 100,
+        nonce: Fr::from(3u64),
+        public_key: nullifier.to_public_key(),
+        stake_public_key: staking.to_public_key(),
+    };
+    let mut settings = wallet_settings(spending.to_public_key());
+    settings.leadership_keys.push(LeadershipCredentials {
+        nullifier_public_key: note.public_key,
+        staking_public_key: note.stake_public_key,
+        key_ids: LeadershipKeyIds {
+            nullifier: "delegated-nf".into(),
+            staking: "delegated-stake".into(),
+        },
+    });
+    let updater = updater();
+    let mut state = wallet_state(&settings, &[], &updater);
+    let kms = kms_api_with_keys(HashMap::from([
+        ("delegated-nf".into(), Key::ZkRaw(nullifier)),
+        ("delegated-stake".into(), Key::ZkRaw(staking)),
+    ]));
+    let (storage, mut writes) = storage_api();
+    let (failed, _) = complete_opening_write(
+        TestWallet::import_note(note, NoteSetIndex::Ledger, &mut state, &storage, &kms),
+        &mut writes,
+        Err("write failed".into()),
+    )
+    .await;
+    assert!(failed.is_err());
+    assert!(
+        state
+            .leadership_wallet()
+            .known_notes()
+            .get(&NoteSetIndex::Ledger)
+            .is_none()
+    );
+    let (registered, records) = complete_opening_write(
+        TestWallet::import_note(note, NoteSetIndex::Ledger, &mut state, &storage, &kms),
+        &mut writes,
+        Ok(()),
+    )
+    .await;
+    let opening = registered.unwrap();
+    let restored = storage_with_records(records);
+    assert_eq!(
+        restored.load_wallet_leadership_notes().await.unwrap()[&NoteSetIndex::Ledger]
+            [&note.commitment()],
+        opening
+    );
+    assert!(restored.load_wallet_known_notes().await.unwrap().is_empty());
+    let channel = NoteSetIndex::Channel(ChannelId::from([1; 32]));
+    for note_set in [NoteSetIndex::Sdp, channel] {
+        let (registered, _) = complete_opening_write(
+            TestWallet::import_note(note, note_set, &mut state, &storage, &kms),
+            &mut writes,
+            Ok(()),
+        )
+        .await;
+        assert_eq!(registered.unwrap().nullifier, opening.nullifier);
+    }
+    let block = WalletBlock {
+        id: HeaderId::from([1; 32]),
+        parent: tip(),
+        epoch: Epoch::new(0),
+        revealed: vec![],
+        withdrawals: vec![],
+        updates: [NoteSetIndex::Ledger, NoteSetIndex::Sdp, channel]
+            .into_iter()
+            .map(|note_set| NoteSetUpdate {
+                note_set,
+                nullifiers: vec![],
+                commitments: vec![note.commitment()],
+            })
+            .collect(),
+    };
+    state.apply_block(&block).unwrap();
+    assert!(
+        state
+            .wallet()
+            .balance(block.id, note.public_key)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!state.wallet().known_keys().contains_key(&note.public_key));
+    assert!(
+        state
+            .leadership_wallet()
+            .wallet_state_at(block.id)
+            .unwrap()
+            .owned_note(NoteSetIndex::Ledger, &note.commitment())
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        state
+            .wallet()
+            .wallet_state_at(block.id)
+            .unwrap()
+            .owned_note(NoteSetIndex::Ledger, &note.commitment())
+            .unwrap()
+            .is_none()
+    );
+    let spent = WalletBlock {
+        id: HeaderId::from([2; 32]),
+        parent: block.id,
+        epoch: Epoch::new(0),
+        revealed: vec![],
+        withdrawals: vec![],
+        updates: vec![NoteSetUpdate {
+            note_set: NoteSetIndex::Ledger,
+            nullifiers: vec![opening.nullifier],
+            commitments: vec![],
+        }],
+    };
+    state.apply_block(&spent).unwrap();
+    let live = state.leadership_wallet().wallet_state_at(spent.id).unwrap();
+    assert!(
+        live.owned_note(NoteSetIndex::Ledger, &note.commitment())
+            .unwrap()
+            .is_none()
+    );
+    for note_set in [NoteSetIndex::Sdp, channel] {
+        assert!(
+            live.owned_note(note_set, &note.commitment())
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            state
+                .wallet()
+                .wallet_state_at(spent.id)
+                .unwrap()
+                .owned_note(note_set, &note.commitment())
+                .unwrap()
+                .is_none()
+        );
+    }
+    let aged = live.aged_notes_at(Epoch::new(2)).unwrap();
+    for note_set in [NoteSetIndex::Sdp, channel] {
+        let (owned, _) = aged
+            .iter()
+            .find(|(owned, _)| owned.note_set == note_set)
+            .unwrap();
+        assert_eq!(
+            state.leadership_key_ids(&owned.note),
+            Some(&settings.leadership_keys[0].key_ids)
+        );
+    }
+    let fork = WalletBlock {
+        id: HeaderId::from([3; 32]),
+        parent: block.id,
+        epoch: Epoch::new(0),
+        revealed: vec![],
+        withdrawals: vec![],
+        updates: vec![NoteSetUpdate {
+            note_set: NoteSetIndex::Sdp,
+            nullifiers: vec![opening.nullifier],
+            commitments: vec![],
+        }],
+    };
+    state.apply_block(&fork).unwrap();
+    let fork_state = state.leadership_wallet().wallet_state_at(fork.id).unwrap();
+    assert!(
+        fork_state
+            .owned_note(NoteSetIndex::Ledger, &note.commitment())
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        fork_state
+            .owned_note(NoteSetIndex::Sdp, &note.commitment())
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        live.owned_note(NoteSetIndex::Sdp, &note.commitment())
+            .unwrap()
+            .is_some()
+    );
+    state.advance_lib(spent.id, 1);
+    assert!(state.leadership_wallet().has_processed_block(spent.id));
+    assert!(state.wallet().has_processed_block(spent.id));
+    assert!(!state.leadership_wallet().has_processed_block(fork.id));
+}
+
+#[tokio::test]
+async fn explicit_leadership_credentials_fail_closed() {
+    let nf = ZkRawKey::new(Fr::from(101u64));
+    let stake = ZkKey::new(Fr::from(202u64));
+    let pk0 = ZkKey::new(Fr::ZERO).raw_key();
+    let kms = kms_api_with_keys(HashMap::from([
+        ("nf".into(), Key::ZkRaw(nf.clone())),
+        ("stake".into(), Key::Zk(stake.clone())),
+        ("pk0".into(), Key::ZkRaw(pk0)),
+        ("ed".into(), Key::Ed25519(Ed25519Key::from_bytes(&[1; 32]))),
+    ]));
+    let valid = LeadershipCredentials {
+        nullifier_public_key: nf.to_public_key(),
+        staking_public_key: stake.to_public_key(),
+        key_ids: LeadershipKeyIds {
+            nullifier: "nf".into(),
+            staking: "stake".into(),
+        },
+    };
+    validate_leadership_credentials(from_ref(&valid), &kms)
+        .await
+        .unwrap();
+    let mut pk0_pair = valid.clone();
+    pk0_pair.nullifier_public_key = *PK0;
+    pk0_pair.key_ids.nullifier = "pk0".into();
+    validate_leadership_credentials(&[pk0_pair], &kms)
+        .await
+        .unwrap();
+    for credentials in [
+        LeadershipCredentials {
+            key_ids: LeadershipKeyIds {
+                nullifier: "missing".into(),
+                ..valid.key_ids.clone()
+            },
+            ..valid.clone()
+        },
+        LeadershipCredentials {
+            key_ids: LeadershipKeyIds {
+                nullifier: "ed".into(),
+                ..valid.key_ids.clone()
+            },
+            ..valid.clone()
+        },
+        LeadershipCredentials {
+            nullifier_public_key: stake.to_public_key(),
+            ..valid.clone()
+        },
+        LeadershipCredentials {
+            staking_public_key: nf.to_public_key(),
+            ..valid.clone()
+        },
+        LeadershipCredentials {
+            staking_public_key: ZkPublicKey::zero(),
+            ..valid.clone()
+        },
+        LeadershipCredentials {
+            staking_public_key: *PK0,
+            ..valid.clone()
+        },
+    ] {
+        assert!(
+            validate_leadership_credentials(&[credentials], &kms)
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        validate_leadership_credentials(&[valid.clone(), valid], &kms)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn revealed_note_in_another_set_is_registered_and_adopted() {
     let key = ZkKey::new(Fr::from(7u64));
     let ledger = known_note(&key, 100, 1);
@@ -454,6 +722,101 @@ async fn revealed_note_in_another_set_is_registered_and_adopted() {
 }
 
 #[tokio::test]
+async fn delegated_sdp_reward_is_discovered_durably_and_aged_for_leadership() {
+    use std::iter::empty;
+
+    use lb_core::{
+        crypto::{Digest as _, Hasher},
+        events::HeaderEvent,
+        mantle::notes::derive_note_nonce,
+        sdp::{Declaration, ServiceType},
+    };
+    use lb_wallet::revealed_notes;
+
+    let nf = ZkRawKey::new(Fr::from(303u64));
+    let stake = ZkRawKey::new(Fr::from(404u64));
+    let mut message = SDPDeclareOp::sample();
+    message.note_pk = nf.to_public_key();
+    message.note_stake_pk = stake.to_public_key();
+    let declaration = Declaration::new(Epoch::new(7), &message);
+    let mut hasher = Hasher::default();
+    hasher.update([0, 7, 0, 0, 0]);
+    let op_id = hasher.finalize().into();
+    let note = Note {
+        stake_public_key: declaration.note_stake_pk,
+        ..Note::new(
+            1000,
+            derive_note_nonce(&op_id, 0, 1000, &declaration.note_pk),
+            declaration.note_pk,
+        )
+    };
+    let mut settings = wallet_settings(ZkKey::new(Fr::from(7u64)).to_public_key());
+    settings.leadership_keys.push(LeadershipCredentials {
+        nullifier_public_key: declaration.note_pk,
+        staking_public_key: declaration.note_stake_pk,
+        key_ids: LeadershipKeyIds {
+            nullifier: "nf".into(),
+            staking: "stake".into(),
+        },
+    });
+    let updater = updater();
+    let mut state = wallet_state(&settings, &[], &updater);
+    let kms = kms_api_with_keys(HashMap::from([
+        ("nf".into(), Key::ZkRaw(nf)),
+        ("stake".into(), Key::ZkRaw(stake)),
+    ]));
+    let (storage, mut writes) = storage_api();
+    let events = Events::from(Event::Header(HeaderEvent::SdpRewardDistributed {
+        service_type: ServiceType::BlendNetwork,
+        note,
+    }));
+    let block = WalletBlock {
+        id: HeaderId::from([1; 32]),
+        parent: tip(),
+        epoch: Epoch::new(0),
+        revealed: revealed_notes(&events, empty()),
+        withdrawals: vec![],
+        updates: vec![NoteSetUpdate {
+            note_set: NoteSetIndex::Ledger,
+            nullifiers: vec![],
+            commitments: vec![note.commitment()],
+        }],
+    };
+    assert_eq!(block.revealed, vec![RevealedNote::Ledger(note)]);
+    let (result, records) = complete_opening_write(
+        TestWallet::add_revealed_notes(&block, &mut state, &storage, &kms),
+        &mut writes,
+        Ok(()),
+    )
+    .await;
+    result.unwrap();
+    let restored = storage_with_records(records);
+    assert!(restored.load_wallet_known_notes().await.unwrap().is_empty());
+    let stored = restored.load_wallet_leadership_notes().await.unwrap();
+    assert_eq!(stored[&NoteSetIndex::Ledger][&note.commitment()].note, note);
+    state.apply_block(&block).unwrap();
+    assert!(
+        state
+            .wallet()
+            .wallet_state_at(block.id)
+            .unwrap()
+            .owned_note(NoteSetIndex::Ledger, &note.commitment())
+            .unwrap()
+            .is_none()
+    );
+    let leader_state = state.leadership_wallet().wallet_state_at(block.id).unwrap();
+    let aged = leader_state.aged_notes_at(Epoch::new(2)).unwrap();
+    assert!(
+        aged.iter()
+            .any(|(owned, _)| owned.note == note && owned.note_set == NoteSetIndex::Ledger)
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the regression verifies both wallet views through checkpoint restoration"
+)]
 async fn identical_openings_survive_storage_and_lib_checkpoint_restore() {
     use lb_core::crypto::ZkHasher;
     let key = ZkKey::new(Fr::from(7u64));
@@ -487,6 +850,7 @@ async fn identical_openings_survive_storage_and_lib_checkpoint_restore() {
     let genesis = HeaderId::from([0; 32]);
     let mut state = ServiceState::from_genesis(
         restored_openings.clone(),
+        restored_openings.clone(),
         0,
         &settings,
         genesis,
@@ -511,16 +875,43 @@ async fn identical_openings_survive_storage_and_lib_checkpoint_restore() {
     state.advance_lib(block.id, 1);
     let bytes = receiver.borrow().clone().unwrap().to_bytes().unwrap();
     let mut recovered = RecoveryState::from_bytes(&bytes).unwrap();
-    let (lib, lib_state) = recovered.take_lib_wallet_state().unwrap();
+    let (lib, lib_state, leadership_state) = recovered.take_lib_wallet_state().unwrap();
+    let mut inconsistent = leadership_state.clone();
+    inconsistent.epoch = Epoch::new(99);
+    assert!(matches!(
+        ServiceState::from_lib_wallet_state(
+            restored_openings.clone(), restored_openings.clone(), 0, lib,
+            lib_state.clone(), inconsistent, &settings, &updater,
+        ),
+        Err(WalletError::InconsistentTracking(id)) if id == lib
+    ));
     let restored = ServiceState::from_lib_wallet_state(
+        restored_openings.clone(),
         restored_openings,
         0,
         lib,
         lib_state,
+        leadership_state,
         &settings,
         &updater,
-    );
+    )
+    .unwrap();
     let at_lib = restored.wallet().wallet_state_at(lib).unwrap();
+    let leadership_at_lib = restored.leadership_wallet().wallet_state_at(lib).unwrap();
+    assert!(
+        leadership_at_lib
+            .owned_note(NoteSetIndex::Ledger, &ledger.note.commitment())
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        leadership_at_lib
+            .owned_note(NoteSetIndex::Sdp, &sdp.note.commitment())
+            .unwrap()
+            .is_some()
+    );
+    assert!(leadership_at_lib.spent[&NoteSetIndex::Ledger].contains(&ledger.nullifier));
+    assert!(restored.leadership_wallet().known_notes().is_empty());
     assert_eq!(at_lib.notes.size(), 1);
     assert_eq!(at_lib.notes[&NoteSetIndex::Sdp].size(), 1);
     assert_eq!(at_lib.spent.size(), 1);
@@ -864,6 +1255,7 @@ async fn assert_restored_notes_are_spendable(
     .unwrap();
     let from_genesis = ServiceState::from_genesis(
         storage.load_wallet_known_notes().await.unwrap(),
+        storage.load_wallet_leadership_notes().await.unwrap(),
         0,
         settings,
         HeaderId::from([0; 32]),
@@ -973,11 +1365,18 @@ impl Display for TestRuntimeServiceId {
     }
 }
 
-pub fn storage_with_records(records: HashMap<Bytes, Bytes>) -> StorageApi<TestTx> {
+pub fn storage_with_records(mut records: HashMap<Bytes, Bytes>) -> StorageApi<TestTx> {
     let (sender, mut requests) = mpsc::channel(1);
     tokio::spawn(async move {
         while let Some(request) = requests.recv().await {
             match request {
+                StorageMsg::BulkStoreConfirmed {
+                    items,
+                    reply_channel,
+                } => {
+                    records.extend(items);
+                    drop(reply_channel.send(Ok(())));
+                }
                 StorageMsg::Load { key, reply_channel } => {
                     drop(reply_channel.send(records.get(&key).cloned()));
                 }
@@ -1029,14 +1428,29 @@ fn chain_api() -> CryptarchiaServiceApi<DummyCryptarchia> {
 }
 
 fn kms_api(key: ZkKey) -> KmsServiceApi<TestKms, TestRuntimeServiceId> {
+    kms_api_with_keys(HashMap::from([
+        ("owner".to_owned(), Key::Zk(key.clone())),
+        ("voucher-master".to_owned(), Key::Zk(key)),
+    ]))
+}
+
+fn kms_api_with_keys(
+    mut keys: HashMap<KeyId, Key>,
+) -> KmsServiceApi<TestKms, TestRuntimeServiceId> {
     let (sender, mut receiver) = mpsc::channel::<KMSMessage<KmsBackend>>(1);
     tokio::spawn(async move {
-        let mut keys = HashMap::from([
-            ("owner".to_owned(), Key::Zk(key.clone())),
-            ("voucher-master".to_owned(), Key::Zk(key)),
-        ]);
         while let Some(message) = receiver.recv().await {
             match message {
+                KMSMessage::PublicKey {
+                    key_id,
+                    reply_channel,
+                } => {
+                    let public = keys
+                        .get(&key_id)
+                        .map(SecuredKey::as_public_key)
+                        .ok_or(PreloadBackendError::NotRegisteredKeyId(key_id));
+                    reply_channel.send(public).unwrap();
+                }
                 KMSMessage::Execute {
                     key_id,
                     operator,
@@ -1055,7 +1469,7 @@ fn kms_api(key: ZkKey) -> KmsServiceApi<TestKms, TestRuntimeServiceId> {
                     keys.insert(key_id.clone(), key_type);
                     reply_channel.send(Ok((key_id, public_key))).unwrap();
                 }
-                _ => panic!("unexpected KMS request"),
+                KMSMessage::Sign { .. } => panic!("unexpected KMS request"),
             }
         }
     });
@@ -1076,6 +1490,7 @@ pub fn known_note(key: &ZkKey, value: Value, nonce: u64) -> KnownNote {
 fn wallet_settings(owner: ZkPublicKey) -> WalletServiceSettings {
     WalletServiceSettings {
         known_keys: HashMap::from([("owner".into(), owner)]),
+        leadership_keys: Vec::new(),
         voucher_master_key_id: "voucher-master".into(),
         recovery_data: RecoveryData::default(),
         pending_note_expiry_blocks: 10,
@@ -1092,6 +1507,7 @@ fn wallet_state<'u>(
     let known_notes = group_known_notes(notes.iter().copied());
     let genesis_notes = notes.iter().map(|note| note.note).collect::<Vec<_>>();
     ServiceState::from_genesis(
+        known_notes.clone(),
         known_notes,
         0,
         settings,
@@ -1158,6 +1574,7 @@ fn wallet_for_backfill<'u>(
     updater: &'u StateUpdater<Option<RecoveryState>>,
 ) -> ServiceState<'u> {
     ServiceState::from_genesis(
+        group_known_notes([known_note]),
         group_known_notes([known_note]),
         0,
         settings,
@@ -2118,6 +2535,7 @@ async fn failed_channel_step_proof_releases_its_set_aware_reservation() {
     let settings = wallet_settings(owner);
     let updater = updater();
     let mut state = ServiceState::from_genesis(
+        group_known_notes([ledger_note, channel_note]),
         group_known_notes([ledger_note, channel_note]),
         0,
         &settings,
