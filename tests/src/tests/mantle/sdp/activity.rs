@@ -92,9 +92,17 @@ async fn sdp_blend_activity() {
     )
     .await;
 
-    // Each declaration's `active` epoch must have advanced past its initial
-    // value, proving activity messages were submitted and accepted.
-    let declarations_after = wait_for_declarations(&node0.client, Duration::from_secs(30)).await;
+    // Check activity on a shared, stable tip. Reaching the target slot on each
+    // node independently does not ensure that either node has the other's
+    // activity transactions on its canonical chain.
+    let declarations_after = wait_for_synchronized_activity(
+        &node0.client,
+        &node1.client,
+        target_slot,
+        &declarations,
+        Duration::from_secs(500),
+    )
+    .await;
 
     // Check if at least one declaration is still present because blocks may
     // have been produced by only one nodes by coincidence
@@ -217,4 +225,49 @@ async fn wait_for_declarations(
     })
     .await
     .expect("SDP declarations should become available")
+}
+
+async fn wait_for_synchronized_activity(
+    first: &NodeHttpClient,
+    second: &NodeHttpClient,
+    target_slot: Slot,
+    initial: &HashMap<ProviderId, Declaration>,
+    duration: Duration,
+) -> HashMap<ProviderId, Declaration> {
+    tokio::time::timeout(duration, async {
+        loop {
+            let (first_info, second_info) =
+                tokio::join!(first.consensus_info(), second.consensus_info());
+            if let (Ok(first_info), Ok(second_info)) = (first_info, second_info) {
+                let first_info = first_info.cryptarchia_info;
+                let second_info = second_info.cryptarchia_info;
+                if first_info.tip == second_info.tip
+                    && first_info.slot >= target_slot
+                    && second_info.slot >= target_slot
+                    && let Ok(declarations) = first.get_sdp_declarations().await
+                    && !declarations.is_empty()
+                    && declarations.values().all(|declaration| {
+                        initial
+                            .get(&declaration.provider_id)
+                            .is_some_and(|old| declaration.active > old.active)
+                    })
+                {
+                    let (first_after, second_after) =
+                        tokio::join!(first.consensus_info(), second.consensus_info());
+                    if let (Ok(first_after), Ok(second_after)) = (first_after, second_after)
+                        && first_after.cryptarchia_info.tip == first_info.tip
+                        && second_after.cryptarchia_info.tip == first_info.tip
+                    {
+                        return declarations
+                            .into_values()
+                            .map(|declaration| (declaration.provider_id, declaration))
+                            .collect();
+                    }
+                }
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("nodes should share a stable tip with refreshed SDP declarations")
 }

@@ -552,6 +552,82 @@ async fn identical_openings_survive_storage_and_lib_checkpoint_restore() {
 }
 
 #[tokio::test]
+async fn existing_reward_key_must_match_and_have_spending_authority() {
+    use lb_groth16::fr_to_bytes;
+    use lb_key_management_system_service::backend::{
+        KMSBackend as _, preload::PreloadKMSBackendSettings,
+    };
+
+    let master = ZkKey::new(7u64.into());
+    let (output, derived) = oneshot::channel();
+    master
+        .execute(UnsafeVoucherOperator::new(Fr::from(0u64), output))
+        .await
+        .unwrap();
+    let reward = ZkKey::new(derived.await.unwrap());
+    let public_key = reward.to_public_key();
+    let key_id = hex::encode(fr_to_bytes(public_key.as_fr()));
+    let direct = reward.raw_key();
+    assert_eq!(direct.to_public_key(), public_key);
+
+    for (existing, accepted) in [
+        (Key::ZkRaw(direct), false),
+        (Key::Zk(ZkKey::new(19u64.into())), false),
+        (Key::Zk(reward.clone()), true),
+    ] {
+        let mut backend = KmsBackend::new(PreloadKMSBackendSettings {
+            keys: HashMap::from([
+                ("voucher-master".into(), Key::Zk(master.clone())),
+                (key_id.clone(), existing),
+            ]),
+        });
+        let (sender, mut receiver) = mpsc::channel(4);
+        tokio::spawn(async move {
+            while let Some(message) = receiver.recv().await {
+                match message {
+                    KMSMessage::Execute {
+                        key_id,
+                        operator,
+                        reply_channel,
+                    } => {
+                        drop(reply_channel.send(backend.execute(&key_id, operator).await));
+                    }
+                    KMSMessage::PublicKey {
+                        key_id,
+                        reply_channel,
+                    } => {
+                        drop(reply_channel.send(backend.public_key(&key_id)));
+                    }
+                    KMSMessage::Register {
+                        key_id,
+                        key_type,
+                        reply_channel,
+                    } => {
+                        let result = backend
+                            .register(&key_id, key_type)
+                            .and_then(|()| backend.public_key(&key_id).map(|key| (key_id, key)));
+                        drop(reply_channel.send(result));
+                    }
+                    KMSMessage::Sign { .. } => panic!("unexpected KMS request"),
+                }
+            }
+        });
+        let kms = KmsServiceApi::<TestKms, TestRuntimeServiceId>::new(OutboundRelay::new(sender));
+        let settings = wallet_settings(master.to_public_key());
+        let (sender, _) = watch::channel(None);
+        let updater = StateUpdater::new(Arc::new(sender));
+        let mut state = wallet_state(&settings, &[], &updater);
+        let result =
+            TestWallet::register_reward_key(&mut state, "voucher-master".into(), 0, &kms).await;
+        assert_eq!(result.is_ok(), accepted);
+        assert_eq!(
+            state.wallet().known_keys().contains_key(&public_key),
+            accepted
+        );
+    }
+}
+
+#[tokio::test]
 async fn reward_keys_wait_for_the_saved_count_and_are_registered_again_on_startup() {
     let key = ZkKey::new(Fr::from(7u64));
     let settings = wallet_settings(key.to_public_key());

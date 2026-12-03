@@ -719,6 +719,39 @@ pub const fn update_cryptarchia(
 /// only under a key it tracks, so a node without it would lose every slot it
 /// wins. Run on the final config, so that it covers the file, the keystore, the
 /// CLI argument and the environment variable alike.
+pub fn check_wallet_spending_keys(user_config: &UserConfig) -> Result<()> {
+    for (key_id, expected_public_key) in &user_config.wallet.known_keys {
+        match user_config.kms.backend.keys.get(key_id) {
+            Some(Key::Zk(key)) if key.to_public_key() == *expected_public_key => {}
+            Some(Key::Zk(_)) => {
+                return Err(eyre!(
+                    "wallet.known_keys public key does not match KMS credential '{key_id}'"
+                ));
+            }
+            Some(_) => {
+                return Err(eyre!(
+                    "wallet.known_keys credential '{key_id}' is not a spending ZK key"
+                ));
+            }
+            None => {
+                return Err(eyre!(
+                    "wallet.known_keys credential '{key_id}' is missing from KMS"
+                ));
+            }
+        }
+    }
+    let voucher_id = &user_config.wallet.voucher_master_key_id;
+    if !matches!(
+        user_config.kms.backend.keys.get(voucher_id),
+        Some(Key::Zk(_))
+    ) {
+        return Err(eyre!(
+            "wallet.voucher_master_key_id '{voucher_id}' is not a registered spending ZK key"
+        ));
+    }
+    Ok(())
+}
+
 pub fn check_leader_funding_key(user_config: &UserConfig) -> Result<()> {
     let funding_pk = user_config.cryptarchia.leader.wallet.funding_pk;
     if user_config

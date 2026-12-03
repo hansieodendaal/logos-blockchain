@@ -215,7 +215,7 @@ fn rederive_note_public_keys(config: &mut Value, keystore: Option<&Keystore>) ->
         .chain(keystore.into_iter().flat_map(Keystore::secret_keys))
         .filter_map(|key| match key {
             Key::Zk(key) => Some((kdf_public_key(key.as_fr()), key.to_public_key())),
-            Key::Ed25519(_) => None,
+            Key::Ed25519(_) | Key::ZkRaw(_) => None,
         })
         .map(|(old, new)| Ok((to_value(old)?, to_value(new)?)))
         .collect::<Result<HashMap<_, _>>>()?;

@@ -13,6 +13,8 @@ mod private;
 pub use self::private::{PK0, SecretKey as UnsecuredZkKey, kdf_public_key};
 mod public;
 pub use self::public::PublicKey;
+mod raw;
+pub use self::raw::ZkRawKey;
 
 // The input secret keys are set by the KMS.
 // The witness of a transfer without the secret keys of its inputs, which the
@@ -48,6 +50,11 @@ impl ZkKey {
     #[must_use]
     pub fn nullifier_key(&self) -> Fr {
         self.0.nullifier_key()
+    }
+
+    #[must_use]
+    pub fn raw_key(&self) -> ZkRawKey {
+        ZkRawKey::new(self.nullifier_key())
     }
 
     #[must_use]

@@ -210,7 +210,7 @@ impl Keystore {
 
         match generic_key {
             Key::Ed25519(inner_key) => Ok((key_id, inner_key.clone().into_unsecured())),
-            Key::Zk(_) => Err(KeystoreError::Ed25519Expected(title)),
+            Key::Zk(_) | Key::ZkRaw(_) => Err(KeystoreError::Ed25519Expected(title)),
         }
     }
 
@@ -225,7 +225,7 @@ impl Keystore {
 
         match generic_key {
             Key::Zk(inner_key) => Ok((id, inner_key.clone().into_unsecured())),
-            Key::Ed25519(_) => Err(KeystoreError::ZkExpected(title)),
+            Key::Ed25519(_) | Key::ZkRaw(_) => Err(KeystoreError::ZkExpected(title)),
         }
     }
 
@@ -238,7 +238,7 @@ impl Keystore {
                     let unsecured = inner_key.clone().into_unsecured();
                     Some((id, unsecured))
                 }
-                Key::Ed25519(_) => None,
+                Key::Ed25519(_) | Key::ZkRaw(_) => None,
             })
     }
 
@@ -293,12 +293,19 @@ fn nested(path: &str, value: Value) -> Value {
     })
 }
 
-fn key_id(key: &Key) -> KeyId {
+#[must_use]
+pub fn key_id(key: &Key) -> KeyId {
     let key_id_bytes = match key {
         Key::Ed25519(ed25519_secret_key) => ed25519_secret_key.as_public_key().to_bytes(),
         Key::Zk(zk_secret_key) => fr_to_bytes(zk_secret_key.as_public_key().as_fr()),
+        Key::ZkRaw(raw_key) => fr_to_bytes(raw_key.as_public_key().as_fr()),
     };
-    hex::encode(key_id_bytes)
+    let encoded = hex::encode(key_id_bytes);
+    if matches!(key, Key::ZkRaw(_)) {
+        format!("zk-raw:{encoded}")
+    } else {
+        encoded
+    }
 }
 
 fn generate_zk_key_from_random_bytes() -> ZkKey {

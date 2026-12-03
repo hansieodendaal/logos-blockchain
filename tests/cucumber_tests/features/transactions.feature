@@ -104,7 +104,7 @@ Feature: Transactions
       | NODE_2    | 2             | WALLET_2A   | NODE_1       |
     When node "NODE_1" is at height 2 in 240 seconds
     And I send 2 transactions of 500 LGO each from wallet "WALLET_1A" to wallet "WALLET_2A"
-    When wallet "WALLET_2A" has 2 or more outputs in 120 seconds
+    When wallet "WALLET_2A" has 2 or more spendable outputs in 120 seconds
     And I send 2 transactions of 250 LGO each from wallet "WALLET_2A" to wallet "WALLET_1A"
     When wallet "WALLET_2A" has all submitted transactions settled in 120 seconds
     And tracked wallet fees equal sponsored fee account spent fees

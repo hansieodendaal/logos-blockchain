@@ -122,7 +122,8 @@ mod tests {
 
     use bytes::{Bytes as RawBytes, Bytes};
     use lb_key_management_system_keys::keys::{
-        Ed25519Key, PayloadEncoding, ZkKey, secured_key::SecureKeyOperator,
+        Ed25519Key, PayloadEncoding, PublicKeyEncoding, ZkKey, ZkRawKey, ZkTransferPayload,
+        secured_key::SecureKeyOperator,
     };
     use num_bigint::BigUint;
     use rand::rngs::OsRng;
@@ -197,6 +198,66 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn raw_and_spending_credentials_coexist_and_dispatch_by_type() {
+        let spending = ZkKey::new(BigUint::from(7u64).into());
+        let raw = spending.raw_key();
+        let spending_id = "spending".to_owned();
+        let raw_id = "raw".to_owned();
+        let mut backend = PreloadKMSBackend::new(PreloadKMSBackendSettings {
+            keys: HashMap::from([
+                (spending_id.clone(), Key::Zk(spending.clone())),
+                (raw_id.clone(), Key::ZkRaw(raw.clone())),
+            ]),
+        });
+        assert_eq!(
+            backend.public_key(&spending_id).unwrap(),
+            PublicKeyEncoding::Zk(spending.to_public_key())
+        );
+        assert_eq!(
+            backend.public_key(&raw_id).unwrap(),
+            PublicKeyEncoding::ZkRaw(raw.to_public_key())
+        );
+        backend
+            .execute(
+                &raw_id,
+                KeyOperators::ZkRaw(Box::new(NoKeyOperator::<ZkRawKey, KeyError>::new())),
+            )
+            .await
+            .unwrap();
+        assert!(
+            backend
+                .execute(
+                    &raw_id,
+                    KeyOperators::Zk(Box::new(NoKeyOperator::<ZkKey, KeyError>::new()))
+                )
+                .await
+                .is_err()
+        );
+        let payload = PayloadEncoding::Zk(ZkTransferPayload::new(0u64.into(), 0u64.into()));
+        assert!(backend.sign(&raw_id, payload.clone()).is_err());
+        assert!(
+            backend
+                .sign_multiple(&[spending_id.clone(), raw_id.clone()], payload.clone())
+                .is_err()
+        );
+        assert!(
+            backend
+                .sign_multiple(&[raw_id.clone(), raw_id.clone()], payload)
+                .is_err()
+        );
+        assert!(matches!(
+            backend.register(&raw_id, Key::Zk(spending)),
+            Err(PreloadBackendError::AlreadyRegisteredKeyId(_))
+        ));
+        let encoded = serde_yaml::to_string(&PreloadKMSBackendSettings {
+            keys: backend.keys.clone(),
+        })
+        .unwrap();
+        let restored: PreloadKMSBackendSettings = serde_yaml::from_str(&encoded).unwrap();
+        assert_eq!(restored.keys, backend.keys);
     }
 
     #[tokio::test]

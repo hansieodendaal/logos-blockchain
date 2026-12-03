@@ -84,6 +84,7 @@ Feature: PoW mining
     When all nodes converged to within 0 blocks in 360 seconds
     And I claim PoW rewards on node "NODE_3" as "POW_CLAIM_TX" within 120 seconds
     Then transaction "POW_CLAIM_TX" is included on node "NODE_1" in 120 seconds
+    And transaction "POW_CLAIM_TX" is included on node "NODE_3" in 120 seconds
     # The balance grows by exactly the reward the claim transaction paid to the
     # account and no more, so the increase is strictly the claimed reward.
     And wallet "WALLET_MINER" balance increased by exactly the reward from claim "POW_CLAIM_TX" over "MINER_BASELINE" in 120 seconds

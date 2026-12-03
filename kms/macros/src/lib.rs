@@ -105,6 +105,16 @@ fn build_operations_impl_for_enum(
     keys_idents: &Ident,
     variants: &Punctuated<Variant, Comma>,
 ) -> TokenStream {
+    let operator_names = variants.iter().map(|variant| {
+        let name = &variant.ident;
+        let cfg = get_cfg_attributes(&variant.attrs);
+        quote! { #(#cfg)* Self::#name(_) => stringify!(#name) }
+    });
+    let key_names = variants.iter().map(|variant| {
+        let name = &variant.ident;
+        let cfg = get_cfg_attributes(&variant.attrs);
+        quote! { #(#cfg)* #keys_idents::#name(_) => stringify!(#name) }
+    });
     let variants: Vec<TokenStream> = variants
         .iter()
         .map(|variant| {
@@ -122,8 +132,8 @@ fn build_operations_impl_for_enum(
                 match (*self, key) {
                     #(#variants,)*
                     (operator, key) => Err(crate::keys::errors::KeyError::UnsupportedKeyOperator {
-                        operator: format!("{operator:?}"),
-                        key: format!("{key:?}"),
+                        operator: match operator { #(#operator_names,)* }.to_owned(),
+                        key: match key { #(#key_names,)* }.to_owned(),
                     }),
                 }
             }
