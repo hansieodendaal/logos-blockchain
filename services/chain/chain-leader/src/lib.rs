@@ -72,7 +72,7 @@ use tx_selection::{TransactionSelection, block_leader_reward, select_transaction
 pub use crate::wallet::LeaderWalletConfig;
 use crate::{
     blend::BlendAdapter,
-    kms::{KmsAdapter as _, PreloadKmsService},
+    kms::{KmsAdapter as _, LeadershipKms, PreloadKmsService},
     leadership::{
         PrivateInputsError, SlotContext, WinningNote, fetch_slot_context, find_winning_note,
         search_for_winning_slots,
@@ -485,12 +485,20 @@ where
                 .await?,
         );
 
-        let kms_api = KmsServiceApi::<PreloadKmsService<RuntimeServiceId>, RuntimeServiceId>::new(
-            self.service_resources_handle
-                .overwatch_handle
-                .relay::<PreloadKmsService<_>>()
-                .await
-                .expect("Relay with KMS service should be available."),
+        let kms_status = self
+            .service_resources_handle
+            .overwatch_handle
+            .status_watcher::<PreloadKmsService<_>>()
+            .await?;
+        let kms_api = LeadershipKms::new(
+            KmsServiceApi::<PreloadKmsService<RuntimeServiceId>, RuntimeServiceId>::new(
+                self.service_resources_handle
+                    .overwatch_handle
+                    .relay::<PreloadKmsService<_>>()
+                    .await
+                    .expect("Relay with KMS service should be available."),
+            ),
+            kms_status,
         );
 
         let (mut current_era, mut slot_timer, mut era_transition_ends) = {
@@ -673,7 +681,7 @@ where
         slot: Slot,
         cryptarchia_api: &CryptarchiaServiceApi<CryptarchiaService>,
         wallet_api: &WalletApi<Wallet, RuntimeServiceId>,
-        kms_api: &KmsServiceApi<PreloadKmsService<RuntimeServiceId>, RuntimeServiceId>,
+        kms_api: &LeadershipKms<RuntimeServiceId>,
         mempool: &MempoolAdapter<Mempool::Item>,
         era_schedule: &EraScheduledConfig,
         reward_public_key: ZkPublicKey,
@@ -814,7 +822,7 @@ where
         winning: WinningNote,
         cryptarchia_api: &CryptarchiaServiceApi<CryptarchiaService>,
         wallet_api: &WalletApi<Wallet, RuntimeServiceId>,
-        kms: &KmsServiceApi<PreloadKmsService<RuntimeServiceId>, RuntimeServiceId>,
+        kms: &LeadershipKms<RuntimeServiceId>,
         mempool: &MempoolAdapter<Mempool::Item>,
         ledger_state: LedgerState,
         era_schedule: &EraScheduledConfig,
@@ -894,6 +902,7 @@ where
         let private = kms
             .build_private_inputs(
                 winning.note.key_id.clone(),
+                winning.note.note.note,
                 winning.public_inputs,
                 wallet_inputs,
                 reward.value,
@@ -986,7 +995,7 @@ where
         msg: LeaderMsg,
         cryptarchia: &CryptarchiaServiceApi<CryptarchiaService>,
         wallet: &WalletApi<Wallet, RuntimeServiceId>,
-        kms: &KmsServiceApi<PreloadKmsService<RuntimeServiceId>, RuntimeServiceId>,
+        kms: &LeadershipKms<RuntimeServiceId>,
         time_relay: &OutboundRelay<TimeServiceMessage>,
         era_schedule: &Arc<EraScheduledConfig>,
     ) {

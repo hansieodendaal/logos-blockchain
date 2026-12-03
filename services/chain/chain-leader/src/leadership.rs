@@ -16,7 +16,6 @@ use lb_core::{
     sdp::blend::{PolEpochState, PolEpochStateSource},
 };
 use lb_cryptarchia_engine::{Epoch, Slot};
-use lb_key_management_system_service::{api::KmsServiceApi, backend::preload::KeyId};
 use lb_ledger::{
     EpochState,
     config::{EraScheduledConfig, config_for_epoch},
@@ -26,7 +25,7 @@ use lb_pol::PolWalletInputsData;
 use lb_time_service::{EpochSlotTickStream, SlotTick, TimeServiceMessage};
 use lb_utils::tokio::task::spawn_blocking;
 use lb_wallet_service::{
-    AgedNote,
+    AgedNote, LeadershipKeyIds as KeyId,
     api::{WalletApi, WalletServiceData},
 };
 use overwatch::{
@@ -39,7 +38,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     WinningPolEpochSlots, WinningPolSlotStream, WinningSlotFuture,
-    kms::{KmsAdapter, PreloadKmsService},
+    kms::{KmsAdapter, LeadershipKms, PreloadKmsService},
     metrics,
 };
 
@@ -232,7 +231,7 @@ pub struct SlotContext {
 pub async fn search_for_winning_slots<CryptarchiaService, Wallet, RuntimeServiceId>(
     cryptarchia_api: CryptarchiaServiceApi<CryptarchiaService>,
     wallet_api: WalletApi<Wallet, RuntimeServiceId>,
-    kms: KmsServiceApi<PreloadKmsService<RuntimeServiceId>, RuntimeServiceId>,
+    kms: LeadershipKms<RuntimeServiceId>,
     time_relay: OutboundRelay<TimeServiceMessage>,
     era_schedule: Arc<EraScheduledConfig>,
     epoch_handoff_sender: mpsc::Sender<WinningPolEpochSlots>,
@@ -504,7 +503,7 @@ fn epoch_winning_slots_stream<RuntimeServiceId>(
                     }
                 };
                 match kms
-                    .build_private_inputs(note.key_id.clone(), public_inputs, wallet, 0)
+                    .build_private_inputs(note.key_id.clone(), note.note.note, public_inputs, wallet, 0)
                     .await
                 {
                     Ok(leader_private) => return Some(leader_private),
@@ -527,8 +526,10 @@ fn epoch_winning_slots_stream<RuntimeServiceId>(
 mod pol_tests {
     use core::fmt;
     use std::{
+        collections::HashMap,
         fmt::Formatter,
         num::{NonZero, NonZeroU32},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     use lb_core::{
@@ -556,6 +557,8 @@ mod pol_tests {
     use lb_time::era::{EpochLength, EraEntriesAfterGenesis, EraSchedule, EraTiming};
     use lb_utils::math::{NonNegativeRatio, PositiveRatio, ProperFraction};
     use lb_wallet::OwnedNote;
+    use overwatch::services::status::{ServiceStatus, StatusWatcher};
+    use tokio::sync::watch;
 
     use super::*;
 
@@ -583,7 +586,10 @@ mod pol_tests {
     ) {
         let config = test_config();
         let kms = DummyKms;
-        let key_id = KeyId::from("0");
+        let key_id = KeyId {
+            nullifier: "0".into(),
+            staking: "0".into(),
+        };
         let sk = UnsecuredZkKey::new(Fr::from(0u64));
         let pk = sk.to_public_key();
 
@@ -627,6 +633,540 @@ mod pol_tests {
             note_sets,
             epoch_state,
         )
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "both production consumers and frozen eligibility use the same KMS fixture"
+    )]
+    async fn independent_credentials_work_for_both_leadership_consumers() {
+        use lb_core::proofs::leader_proof::Groth16LeaderProof;
+        use lb_key_management_system_service::{
+            api::KmsServiceApi,
+            backend::{
+                KMSBackend as _,
+                preload::{PreloadKMSBackend, PreloadKMSBackendSettings},
+            },
+            keys::{Key, ZkRawKey, kdf_public_key},
+            message::KMSMessage,
+        };
+        use tokio::spawn;
+
+        let (config, _, _, _, mut epoch_state) = scan_test_fixtures();
+        let nf_sk = Fr::from(7u64);
+        let staking_sk = Fr::from(19u64);
+        let note = Note {
+            stake_public_key: kdf_public_key(&staking_sk),
+            ..Note::new(1000, Fr::from(11u64), kdf_public_key(&nf_sk))
+        };
+        let (_, aged_path) = CommitmentMmr::new()
+            .push_with_paths(note.commitment(), &mut [])
+            .unwrap();
+        let latest = LedgerState::from_notes([note], &config, &genesis_parameters())
+            .latest_note_sets()
+            .clone();
+        epoch_state.note_sets = latest.clone();
+        let key_id = KeyId {
+            nullifier: "leader-nf".into(),
+            staking: "leader-stake".into(),
+        };
+        let aged = vec![AgedNote {
+            note: OwnedNote {
+                note,
+                note_set: NoteSetIndex::Ledger,
+                nullifier: derive_note_nullifier(&note.commitment(), &nf_sk),
+                path: aged_path.clone(),
+            },
+            aged_path,
+            key_id: key_id.clone(),
+        }];
+        let backend = PreloadKMSBackend::new(PreloadKMSBackendSettings {
+            keys: [
+                (key_id.nullifier.clone(), Key::ZkRaw(ZkRawKey::new(nf_sk))),
+                (
+                    key_id.staking.clone(),
+                    Key::ZkRaw(ZkRawKey::new(staking_sk)),
+                ),
+            ]
+            .into(),
+        });
+        let (sender, mut receiver) = mpsc::channel(8);
+        let public_queries = Arc::new(AtomicUsize::new(0));
+        let observed_queries = Arc::clone(&public_queries);
+        spawn(async move {
+            while let Some(message) = receiver.recv().await {
+                match message {
+                    KMSMessage::PublicKey {
+                        key_id,
+                        reply_channel,
+                    } => {
+                        observed_queries.fetch_add(1, Ordering::SeqCst);
+                        drop(reply_channel.send(backend.public_key(&key_id)));
+                    }
+                    KMSMessage::Execute {
+                        key_id,
+                        operator,
+                        reply_channel,
+                    } => drop(reply_channel.send(backend.execute(&key_id, operator).await)),
+                    _ => panic!("unexpected KMS request"),
+                }
+            }
+        });
+        let (_status_tx, status_rx) = watch::channel(ServiceStatus::Ready);
+        let kms = LeadershipKms::new(
+            KmsServiceApi::<PreloadKmsService<TestRuntimeServiceId>, TestRuntimeServiceId>::new(
+                OutboundRelay::new(sender),
+            ),
+            StatusWatcher::new(status_rx),
+        );
+        let eras = single_era(config);
+        let start = eras.starting_slot_for_epoch(epoch_state.epoch);
+        let mut scan =
+            epoch_winning_slots_stream(&eras, epoch_state.clone(), &aged, kms.clone(), start);
+        let scanned = loop {
+            let future = scan
+                .next()
+                .await
+                .expect("the easy lottery has a winning slot");
+            if let Some(private) = future.await {
+                break private;
+            }
+        };
+        let slot = Slot::from(scanned.input().chain.slot_number);
+        let scanned_public = public_inputs_for_slot(&epoch_state, slot, &latest);
+        let proof = Groth16LeaderProof::prove(scanned).unwrap();
+        assert!(proof.verify(&scanned_public, Fr::from(0u64)));
+        let spent = latest
+            .clone()
+            .update_ledger(
+                latest
+                    .ledger()
+                    .clone()
+                    .execute_spending(&[aged[0].note.nullifier])
+                    .unwrap(),
+            )
+            .end_block(2, 1024)
+            .unwrap();
+        let mut after_spend =
+            epoch_winning_slots_stream(&eras, epoch_state.clone(), &aged, kms.clone(), slot);
+        assert!(after_spend.next().await.unwrap().await.is_some());
+        assert!(
+            find_winning_note(&aged, &epoch_state, &spent, slot, &kms)
+                .await
+                .is_none()
+        );
+        let winning = find_winning_note(&aged, &epoch_state, &latest, slot, &kms)
+            .await
+            .unwrap();
+        let private = kms
+            .build_private_inputs(
+                winning.note.key_id,
+                note,
+                winning.public_inputs,
+                winning.wallet_inputs,
+                0,
+            )
+            .await
+            .unwrap();
+        let proof = Groth16LeaderProof::prove(private).unwrap();
+        assert!(proof.verify(&winning.public_inputs, Fr::from(0u64)));
+        assert_eq!(public_queries.load(Ordering::SeqCst), 2);
+        let swapped = KeyId {
+            nullifier: "leader-stake".into(),
+            staking: "leader-nf".into(),
+        };
+        assert!(
+            kms.check_winning_with_key(swapped, &note, &winning.public_inputs)
+                .await
+                .is_err()
+        );
+        let missing = KeyId {
+            nullifier: "missing".into(),
+            staking: "leader-stake".into(),
+        };
+        assert!(
+            kms.check_winning_with_key(missing, &note, &winning.public_inputs)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "each credential pairing shares the same proof and membership fixture"
+    )]
+    async fn credential_role_combinations_generate_valid_leadership_proofs() {
+        use lb_core::{
+            crypto::{Digest as _, Hasher},
+            mantle::notes::derive_note_nonce,
+            proofs::leader_proof::Groth16LeaderProof,
+        };
+        use lb_key_management_system_service::{
+            api::KmsServiceApi,
+            backend::{
+                KMSBackend as _,
+                preload::{PreloadKMSBackend, PreloadKMSBackendSettings},
+            },
+            keys::{Key, ZkRawKey},
+            message::KMSMessage,
+        };
+        use tokio::spawn;
+
+        let spending_a = ZkKey::new(Fr::from(101u64));
+        let spending_b = ZkKey::new(Fr::from(202u64));
+        let raw_a = ZkRawKey::new(Fr::from(303u64));
+        let raw_b = ZkRawKey::new(Fr::from(404u64));
+        let credentials = [
+            (
+                "spending-a",
+                spending_a.to_public_key(),
+                spending_a.nullifier_key(),
+            ),
+            (
+                "spending-b",
+                spending_b.to_public_key(),
+                spending_b.nullifier_key(),
+            ),
+            ("raw-a", raw_a.to_public_key(), *raw_a.as_fr()),
+            ("raw-b", raw_b.to_public_key(), *raw_b.as_fr()),
+        ];
+        let backend = PreloadKMSBackend::new(PreloadKMSBackendSettings {
+            keys: [
+                ("spending-a".into(), Key::Zk(spending_a)),
+                ("spending-b".into(), Key::Zk(spending_b)),
+                ("raw-a".into(), Key::ZkRaw(raw_a)),
+                ("raw-b".into(), Key::ZkRaw(raw_b)),
+            ]
+            .into(),
+        });
+        let (sender, mut receiver) = mpsc::channel(8);
+        spawn(async move {
+            while let Some(message) = receiver.recv().await {
+                match message {
+                    KMSMessage::PublicKey {
+                        key_id,
+                        reply_channel,
+                    } => {
+                        drop(reply_channel.send(backend.public_key(&key_id)));
+                    }
+                    KMSMessage::Execute {
+                        key_id,
+                        operator,
+                        reply_channel,
+                    } => {
+                        drop(reply_channel.send(backend.execute(&key_id, operator).await));
+                    }
+                    _ => panic!("unexpected KMS request"),
+                }
+            }
+        });
+        let (_status_tx, status_rx) = watch::channel(ServiceStatus::Ready);
+        let kms = LeadershipKms::new(
+            KmsServiceApi::<PreloadKmsService<TestRuntimeServiceId>, TestRuntimeServiceId>::new(
+                OutboundRelay::new(sender),
+            ),
+            StatusWatcher::new(status_rx),
+        );
+        let (config, _, _, _, mut epoch_state) = scan_test_fixtures();
+        let eras = single_era(config.clone());
+
+        for (nf_index, stake_index) in [(0, 0), (0, 1), (2, 3), (2, 2), (0, 3), (2, 1)] {
+            let (nf_id, nf_public, nf_secret) = credentials[nf_index];
+            let (stake_id, stake_public, _) = credentials[stake_index];
+            let nonce = if (nf_index, stake_index) == (2, 3) {
+                let mut hasher = Hasher::default();
+                hasher.update([0, 7, 0, 0, 0]);
+                derive_note_nonce(&hasher.finalize().into(), 0, 1000, &nf_public)
+            } else {
+                Fr::from(11u64)
+            };
+            let note = Note {
+                stake_public_key: stake_public,
+                ..Note::new(1000, nonce, nf_public)
+            };
+            let (_, aged_path) = CommitmentMmr::new()
+                .push_with_paths(note.commitment(), &mut [])
+                .unwrap();
+            let note_sets = LedgerState::from_notes([note], &config, &genesis_parameters())
+                .latest_note_sets()
+                .clone();
+            epoch_state.note_sets = note_sets.clone();
+            let aged = [AgedNote {
+                note: OwnedNote {
+                    note,
+                    note_set: NoteSetIndex::Ledger,
+                    nullifier: derive_note_nullifier(&note.commitment(), &nf_secret),
+                    path: aged_path.clone(),
+                },
+                aged_path,
+                key_id: KeyId {
+                    nullifier: nf_id.into(),
+                    staking: stake_id.into(),
+                },
+            }];
+            let start = eras.starting_slot_for_epoch(epoch_state.epoch);
+            let mut scan =
+                epoch_winning_slots_stream(&eras, epoch_state.clone(), &aged, kms.clone(), start);
+            let private = loop {
+                let candidate = scan.next().await.expect("expected a winning slot");
+                if let Some(private) = candidate.await {
+                    break private;
+                }
+            };
+            let slot = Slot::from(private.input().chain.slot_number);
+            let public = public_inputs_for_slot(&epoch_state, slot, &note_sets);
+            let proof = Groth16LeaderProof::prove(private).unwrap();
+            assert!(proof.verify(&public, Fr::from(0u64)), "{nf_id}/{stake_id}");
+
+            let winning = find_winning_note(&aged, &epoch_state, &note_sets, slot, &kms)
+                .await
+                .expect("the same note is eligible for block leadership");
+            let private = kms
+                .build_private_inputs(
+                    winning.note.key_id,
+                    note,
+                    winning.public_inputs,
+                    winning.wallet_inputs,
+                    0,
+                )
+                .await
+                .unwrap();
+            let proof = Groth16LeaderProof::prove(private).unwrap();
+            assert!(
+                proof.verify(&winning.public_inputs, Fr::from(0u64)),
+                "{nf_id}/{stake_id}"
+            );
+
+            if (nf_index, stake_index) == (2, 3) {
+                let channel_id = ChannelId::from([7; 32]);
+                let sets = note_sets.clone().with_channel(channel_id);
+                let channel = sets
+                    .channel(&channel_id)
+                    .unwrap()
+                    .clone()
+                    .execute_adding(&[note.commitment()])
+                    .unwrap();
+                let aged_sets = sets.update_channel(channel).end_block(2, 1024).unwrap();
+                let spent_ledger = aged_sets
+                    .ledger()
+                    .clone()
+                    .execute_spending(&[aged[0].note.nullifier])
+                    .unwrap();
+                let latest = aged_sets
+                    .clone()
+                    .update_ledger(spent_ledger)
+                    .end_block(3, 1024)
+                    .unwrap();
+                epoch_state.note_sets = aged_sets;
+                assert!(
+                    find_winning_note(&aged, &epoch_state, &latest, slot, &kms)
+                        .await
+                        .is_none()
+                );
+                let channel_note = [AgedNote {
+                    note: OwnedNote {
+                        note_set: NoteSetIndex::Channel(channel_id),
+                        ..aged[0].note.clone()
+                    },
+                    aged_path: aged[0].aged_path.clone(),
+                    key_id: aged[0].key_id.clone(),
+                }];
+                let winning = find_winning_note(&channel_note, &epoch_state, &latest, slot, &kms)
+                    .await
+                    .expect("spending Ledger does not spend the channel membership");
+                let private = kms
+                    .build_private_inputs(
+                        winning.note.key_id,
+                        note,
+                        winning.public_inputs,
+                        winning.wallet_inputs,
+                        0,
+                    )
+                    .await
+                    .unwrap();
+                let proof = Groth16LeaderProof::prove(private).unwrap();
+                assert!(proof.verify(&winning.public_inputs, Fr::from(0u64)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "each dispatched operation uses one backend generation"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "restart cases share the same credential and service fixture"
+    )]
+    async fn kms_restart_invalidates_cached_credential_bindings() {
+        use lb_key_management_system_service::{
+            api::KmsServiceApi,
+            backend::{
+                KMSBackend as _,
+                preload::{PreloadKMSBackend, PreloadKMSBackendSettings},
+            },
+            keys::{Key, ZkRawKey},
+            message::KMSMessage,
+        };
+        use tokio::{spawn, sync::Mutex};
+
+        let nf = ZkRawKey::new(Fr::from(7u64));
+        let stake = ZkRawKey::new(Fr::from(19u64));
+        let note = Note {
+            stake_public_key: stake.to_public_key(),
+            ..Note::new(1000, Fr::from(11u64), nf.to_public_key())
+        };
+        let make_backend = |nullifier: Option<ZkRawKey>| {
+            let mut keys = HashMap::from([("stake".into(), Key::ZkRaw(stake.clone()))]);
+            if let Some(key) = nullifier {
+                keys.insert("nf".into(), Key::ZkRaw(key));
+            }
+            PreloadKMSBackend::new(PreloadKMSBackendSettings { keys })
+        };
+        let backend = Arc::new(Mutex::new(make_backend(Some(nf.clone()))));
+        let service_backend = Arc::clone(&backend);
+        let (sender, mut receiver) = mpsc::channel(8);
+        let (status_tx, status_rx) = watch::channel(ServiceStatus::Ready);
+        let service_status = status_tx.clone();
+        let restart_during_lottery = Arc::new(AtomicBool::new(false));
+        let restart_requested = Arc::clone(&restart_during_lottery);
+        let restart_during_lookup = Arc::new(AtomicBool::new(false));
+        let lookup_restart_requested = Arc::clone(&restart_during_lookup);
+        let public_queries = Arc::new(AtomicUsize::new(0));
+        let observed_queries = Arc::clone(&public_queries);
+        let mut replacement = Some(make_backend(None));
+        let mut lookup_replacement = Some(make_backend(None));
+        let service = spawn(async move {
+            while let Some(message) = receiver.recv().await {
+                let mut backend = service_backend.lock().await;
+                match message {
+                    KMSMessage::PublicKey {
+                        key_id,
+                        reply_channel,
+                    } => {
+                        observed_queries.fetch_add(1, Ordering::SeqCst);
+                        let result = backend.public_key(&key_id);
+                        if lookup_restart_requested.swap(false, Ordering::SeqCst) {
+                            *backend = lookup_replacement.take().unwrap();
+                            service_status.send_replace(ServiceStatus::Stopped);
+                            service_status.send_replace(ServiceStatus::Ready);
+                        }
+                        drop(reply_channel.send(result));
+                    }
+                    KMSMessage::Execute {
+                        key_id,
+                        operator,
+                        reply_channel,
+                    } => {
+                        let result = backend.execute(&key_id, operator).await;
+                        if restart_requested.swap(false, Ordering::SeqCst) {
+                            *backend = replacement.take().unwrap();
+                            service_status.send_replace(ServiceStatus::Stopped);
+                            service_status.send_replace(ServiceStatus::Ready);
+                        }
+                        drop(reply_channel.send(result));
+                    }
+                    _ => panic!("unexpected KMS request"),
+                }
+            }
+        });
+        let kms = LeadershipKms::new(
+            KmsServiceApi::<PreloadKmsService<TestRuntimeServiceId>, TestRuntimeServiceId>::new(
+                OutboundRelay::new(sender),
+            ),
+            StatusWatcher::new(status_rx),
+        );
+        let ids = KeyId {
+            nullifier: "nf".into(),
+            staking: "stake".into(),
+        };
+        let (_, _, _, note_sets, epoch_state) = scan_test_fixtures();
+        let public = public_inputs_for_slot(&epoch_state, 1u64.into(), &note_sets);
+        assert!(
+            kms.check_winning_with_key(ids.clone(), &note, &public)
+                .await
+                .is_ok()
+        );
+        assert_eq!(public_queries.load(Ordering::SeqCst), 2);
+        assert!(
+            kms.check_winning_with_key(ids.clone(), &note, &public)
+                .await
+                .is_ok()
+        );
+        assert_eq!(public_queries.load(Ordering::SeqCst), 2);
+
+        for replacement in [None, Some(ZkRawKey::new(Fr::from(42u64)))] {
+            *backend.lock().await = make_backend(replacement);
+            status_tx.send_replace(ServiceStatus::Stopped);
+            status_tx.send_replace(ServiceStatus::Ready);
+            assert!(
+                kms.check_winning_with_key(ids.clone(), &note, &public)
+                    .await
+                    .is_err()
+            );
+            *backend.lock().await = make_backend(Some(nf.clone()));
+            status_tx.send_replace(ServiceStatus::Stopped);
+            status_tx.send_replace(ServiceStatus::Ready);
+            assert!(
+                kms.check_winning_with_key(ids.clone(), &note, &public)
+                    .await
+                    .is_ok()
+            );
+        }
+        // Return an old backend's successful lookup only after publishing the
+        // replacement backend's coalesced restart notifications.
+        status_tx.send_replace(ServiceStatus::Stopped);
+        status_tx.send_replace(ServiceStatus::Ready);
+        restart_during_lookup.store(true, Ordering::SeqCst);
+        let queries_before_restart = public_queries.load(Ordering::SeqCst);
+        assert!(
+            kms.check_winning_with_key(ids.clone(), &note, &public)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            public_queries.load(Ordering::SeqCst),
+            queries_before_restart + 2
+        );
+        assert!(
+            kms.check_winning_with_key(ids.clone(), &note, &public)
+                .await
+                .is_err()
+        );
+        *backend.lock().await = make_backend(Some(nf.clone()));
+        status_tx.send_replace(ServiceStatus::Stopped);
+        status_tx.send_replace(ServiceStatus::Ready);
+        assert!(
+            kms.check_winning_with_key(ids.clone(), &note, &public)
+                .await
+                .is_ok()
+        );
+
+        restart_during_lottery.store(true, Ordering::SeqCst);
+        assert!(
+            kms.check_winning_with_key(ids.clone(), &note, &public)
+                .await
+                .is_err()
+        );
+        status_tx.send_replace(ServiceStatus::Stopped);
+        let queries = public_queries.load(Ordering::SeqCst);
+        assert!(
+            kms.check_winning_with_key(ids.clone(), &note, &public)
+                .await
+                .is_err()
+        );
+        assert_eq!(public_queries.load(Ordering::SeqCst), queries);
+        service.abort();
+        assert!(service.await.unwrap_err().is_cancelled());
+        drop(status_tx);
+        assert!(
+            kms.check_winning_with_key(ids, &note, &public)
+                .await
+                .is_err()
+        );
     }
 
     /// The scan only emits winning slots within `[start_slot, epoch_end)`: it
@@ -911,6 +1451,7 @@ mod pol_tests {
         async fn build_private_inputs(
             &self,
             _: Self::KeyId,
+            _: Note,
             public_inputs: LeaderPublic,
             wallet: PolWalletInputsData,
             reward_value: Value,
@@ -932,6 +1473,10 @@ mod pol_tests {
 
     #[derive(Debug)]
     struct TestRuntimeServiceId;
+
+    impl AsServiceId<PreloadKmsService<Self>> for TestRuntimeServiceId {
+        const SERVICE_ID: Self = Self;
+    }
 
     impl Display for TestRuntimeServiceId {
         fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {

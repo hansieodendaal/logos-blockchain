@@ -154,6 +154,18 @@ kms:
       bb03240553c9f1572c98f99ddda9a9f9d3a2c8e5637ccab72bb679d2e5d7ef09: !Zk b0c674717f055cb39643adffd53447415569346021f47818af78c86812d36b13
       dc4aec617a8889e651c88997f2c4ba7e606cc553434a526f73109d26aa9d69ac: !Ed25519 e01039077e592ce1c454c5e8ffe2f571f6fad6106ff0e1895c9a403c126ba80f
 wallet:
+  # Spending keys automatically use the same KMS credential for both
+  # leadership roles. To use independent credentials, configure their actual
+  # KMS identifiers and the two public keys carried by the note:
+  # leadership_keys:
+  #   - nullifier_public_key: <note-public-key>
+  #     staking_public_key: <note-stake-public-key>
+  #     key_ids:
+  #       nullifier: <nullifier-kms-id>
+  #       staking: <staking-kms-id>
+  # Each identifier may refer to a !Zk spending key or an imported !ZkRaw
+  # credential. A delegated note needs no corresponding spending key here.
+  # Import its opening before it is included; earlier notes are not recovered.
   known_keys:
     1364046c5ecd9d38825c2c5f1496b53822a819da7fb11e9c3eb8e9563cc92a0b: 1364046c5ecd9d38825c2c5f1496b53822a819da7fb11e9c3eb8e9563cc92a0b
     c552888bf83ed3a9c4d7c49f58f572733222e073df718024fa64a27b3b51541b: c552888bf83ed3a9c4d7c49f58f572733222e073df718024fa64a27b3b51541b

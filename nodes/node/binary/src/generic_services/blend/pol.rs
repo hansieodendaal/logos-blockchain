@@ -262,6 +262,118 @@ mod tests {
 
     const EPOCH_SLOTS: u64 = 100;
 
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the test constructs and verifies the production quota proof"
+    )]
+    async fn independent_credentials_produce_a_valid_leadership_quota_proof() {
+        use lb_blend::proofs::quota::{
+            KeyIndex, Quota, VerifiedProofOfQuota,
+            inputs::prove::{
+                PrivateInputs, PublicInputs,
+                public::{CoreInputs, LeaderInputs, PowInputs},
+            },
+        };
+        use lb_core::{
+            mantle::{
+                note_set::{CommitmentMmr, NoteSetIndex, NoteSets},
+                notes::derive_note_nullifier,
+            },
+            proofs::leader_proof::{LeaderPublic, pol_wallet_inputs},
+        };
+        use lb_key_management_system_service::{
+            keys::{
+                PK0, UnverifiedEd25519PublicKey, ZkKey, ZkRawKey, kdf_public_key,
+                secured_key::SecuredKey as _,
+            },
+            operators::zk::leader::{CompleteLeadershipWitness, PrepareLeadershipNullifier},
+        };
+        use lb_pol::LotteryConstants;
+        use lb_utils::math::ProperFraction;
+
+        let nf_secret = ZkKey::new(Fr::ZERO).nullifier_key();
+        let stake_secret = Fr::from(19u64);
+        let note = Note {
+            value: 1000,
+            nonce: Fr::from(11u64),
+            public_key: kdf_public_key(&nf_secret),
+            stake_public_key: kdf_public_key(&stake_secret),
+        };
+        assert_eq!(note.public_key, *PK0);
+        let commitment = note.commitment();
+        let (_, path) = CommitmentMmr::new()
+            .push_with_paths(commitment, &mut [])
+            .unwrap();
+        let sets = NoteSets::new();
+        let ledger = sets.ledger().clone().execute_adding(&[commitment]).unwrap();
+        let sets = sets.update_ledger(ledger).end_block(1, 1024).unwrap();
+        let nullifier = derive_note_nullifier(&commitment, &nf_secret);
+        let (lottery_0, lottery_1) =
+            LotteryConstants::new(ProperFraction::new(1, 10.try_into().unwrap()).unwrap())
+                .compute_lottery_values(note.value);
+        let eligible = sets.eligible_root();
+        let public = (0..10_000u64)
+            .map(|nonce| {
+                LeaderPublic::new(eligible, eligible, Fr::from(nonce), 0, lottery_0, lottery_1)
+            })
+            .find(|public| public.check_winning(note.value, commitment.0, stake_secret))
+            .unwrap();
+        let wallet =
+            pol_wallet_inputs(&note, NoteSetIndex::Ledger, &nullifier, &path, &sets, &sets)
+                .unwrap();
+        let (sender, receiver) = oneshot::channel();
+        ZkRawKey::new(nf_secret)
+            .execute(PrepareLeadershipNullifier::<ZkRawKey>::new(
+                sender, note, wallet,
+            ))
+            .await
+            .unwrap();
+        let (sender, receiver_private) = oneshot::channel();
+        ZkRawKey::new(stake_secret)
+            .execute(CompleteLeadershipWitness::<ZkRawKey>::new(
+                sender,
+                note,
+                public,
+                receiver.await.unwrap(),
+                0,
+            ))
+            .await
+            .unwrap();
+        let private = receiver_private.await.unwrap();
+        let quota_private = leadership_quota_inputs(&private);
+        assert_eq!(quota_private.nullifier_key, nf_secret);
+        assert_eq!(quota_private.staking_secret_key, stake_secret);
+        let quota_public = PublicInputs {
+            signing_key: UnverifiedEd25519PublicKey::from_bytes(&[1; 32])
+                .unwrap()
+                .into_inner(),
+            core: CoreInputs {
+                zk_root: Fr::ZERO,
+                quota: Quota::ONE,
+            },
+            leader: LeaderInputs {
+                pol_eligible_aged: eligible,
+                pol_epoch_nonce: public.epoch_nonce,
+                message_quota: Quota::ONE,
+                lottery_0,
+                lottery_1,
+                pol_window_first_slot: 0,
+                pol_window_last_slot: 0,
+            },
+            pow: PowInputs::disabled(),
+        };
+        let (proof, _) = VerifiedProofOfQuota::new(
+            &quota_public,
+            PrivateInputs::new_proof_of_leadership_quota_inputs(
+                KeyIndex::new::<0>(),
+                quota_private,
+            ),
+        )
+        .unwrap();
+        proof.into_inner().verify(&quota_public).unwrap();
+    }
+
     /// The chain leader's handoff of an epoch made of `slots`.
     fn handoff(
         slots: impl Stream<Item = WinningSlotFuture> + Send + Unpin + 'static,

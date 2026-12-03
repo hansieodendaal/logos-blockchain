@@ -26,7 +26,10 @@ use overwatch::services::state::StateUpdater;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 
-use crate::{KeyId, ReservationHandoff, ReservationJob, WalletServiceError, WalletServiceSettings};
+use crate::{
+    KeyId, LeadershipKeyIds, ReservationHandoff, ReservationJob, WalletServiceError,
+    WalletServiceSettings,
+};
 
 pub type Wallet = lb_wallet::Wallet<KeyId>;
 
@@ -414,11 +417,11 @@ impl PendingNotes {
 pub struct RecoveryState {
     /// [`WalletState`] at the last known LIB.
     /// `None` until the first recovery state update.
-    lib_wallet_state: Option<(HeaderId, WalletState)>,
+    lib_wallet_state: Option<(HeaderId, WalletState, WalletState)>,
 }
 
 impl RecoveryState {
-    pub const fn take_lib_wallet_state(&mut self) -> Option<(HeaderId, WalletState)> {
+    pub const fn take_lib_wallet_state(&mut self) -> Option<(HeaderId, WalletState, WalletState)> {
         self.lib_wallet_state.take()
     }
 }
@@ -438,6 +441,8 @@ impl overwatch::services::state::ServiceState for RecoveryState {
 pub struct ServiceState<'u> {
     next_reward_key_index: u64,
     wallet: Wallet,
+    leadership_wallet: Wallet,
+    leadership_keys: HashMap<(ZkPublicKey, ZkPublicKey), LeadershipKeyIds>,
     lib: HeaderId,
     updater: &'u StateUpdater<Option<RecoveryState>>,
     pending_notes: PendingNotes,
@@ -447,22 +452,56 @@ pub struct ServiceState<'u> {
 
 impl<'u> ServiceState<'u> {
     // Restores the wallet persisted at its LIB.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "both wallet views are restored at the same LIB"
+    )]
     pub fn from_lib_wallet_state(
         known_notes: KnownNotes,
+        leadership_notes: KnownNotes,
         next_reward_key_index: u64,
         lib: HeaderId,
         wallet_state: WalletState,
+        leadership_state: WalletState,
         settings: &WalletServiceSettings,
         updater: &'u StateUpdater<Option<RecoveryState>>,
-    ) -> Self {
+    ) -> Result<Self, WalletError> {
+        if wallet_state.epoch != leadership_state.epoch
+            || wallet_state.commitments.size() != leadership_state.commitments.size()
+            || wallet_state.commitments.iter().any(|(set, mmr)| {
+                leadership_state
+                    .commitments
+                    .get(set)
+                    .is_none_or(|other| mmr.frontier_root() != other.frontier_root())
+            })
+        {
+            return Err(WalletError::InconsistentTracking(lib));
+        }
         let wallet =
             Wallet::from_lib_wallet_state(known_keys(settings), known_notes, lib, wallet_state);
-        Self::with_wallet(wallet, lib, next_reward_key_index, settings, updater)
+        let mut leadership_wallet =
+            Wallet::from_lib_wallet_state([], leadership_notes, lib, leadership_state);
+        leadership_wallet
+            .forget_final_known_notes(lib)
+            .expect("restored leadership LIB exists");
+        Ok(Self::with_wallet(
+            wallet,
+            leadership_wallet,
+            lib,
+            next_reward_key_index,
+            settings,
+            updater,
+        ))
     }
 
     // A fresh wallet follows the note sets from the genesis block.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "both wallet views share the genesis state"
+    )]
     pub fn from_genesis(
         known_notes: KnownNotes,
+        leadership_notes: KnownNotes,
         next_reward_key_index: u64,
         settings: &WalletServiceSettings,
         genesis: HeaderId,
@@ -477,8 +516,16 @@ impl<'u> ServiceState<'u> {
             genesis_notes,
             genesis_service_notes,
         )?;
+        let leadership_wallet = Wallet::from_genesis(
+            [],
+            leadership_notes,
+            genesis,
+            genesis_notes,
+            genesis_service_notes,
+        )?;
         Ok(Self::with_wallet(
             wallet,
+            leadership_wallet,
             genesis,
             next_reward_key_index,
             settings,
@@ -488,14 +535,38 @@ impl<'u> ServiceState<'u> {
 
     fn with_wallet(
         wallet: Wallet,
+        leadership_wallet: Wallet,
         lib: HeaderId,
         next_reward_key_index: u64,
         settings: &WalletServiceSettings,
         updater: &'u StateUpdater<Option<RecoveryState>>,
     ) -> Self {
+        let mut leadership_keys = settings
+            .leadership_keys
+            .iter()
+            .map(|credential| {
+                (
+                    (
+                        credential.nullifier_public_key,
+                        credential.staking_public_key,
+                    ),
+                    credential.key_ids.clone(),
+                )
+            })
+            .collect::<HashMap<_, _>>();
+        for (id, pk) in &settings.known_keys {
+            leadership_keys
+                .entry((*pk, *pk))
+                .or_insert_with(|| LeadershipKeyIds {
+                    nullifier: id.clone(),
+                    staking: id.clone(),
+                });
+        }
         Self {
             next_reward_key_index,
             wallet,
+            leadership_wallet,
+            leadership_keys,
             lib,
             updater,
             pending_notes: PendingNotes::default(),
@@ -535,6 +606,12 @@ impl<'u> ServiceState<'u> {
     }
 
     pub fn add_known_key(&mut self, pk: ZkPublicKey, key_id: KeyId) {
+        self.leadership_keys
+            .entry((pk, pk))
+            .or_insert_with(|| LeadershipKeyIds {
+                nullifier: key_id.clone(),
+                staking: key_id.clone(),
+            });
         self.wallet.add_known_key(pk, key_id);
     }
 
@@ -544,16 +621,25 @@ impl<'u> ServiceState<'u> {
         storage: &StorageApi<Tx>,
         notes: &[KnownNote],
     ) -> Result<(), WalletServiceError> {
-        storage
-            .store_wallet_known_notes(notes)
-            .await
-            .map_err(WalletServiceError::PersistedState)?;
-        self.wallet.add_known_notes(notes.iter().copied());
-        Ok(())
+        let leadership = notes
+            .iter()
+            .copied()
+            .filter(|note| self.leadership_key_ids(&note.note).is_some())
+            .collect::<Vec<_>>();
+        self.store_openings(storage, notes, &leadership).await
     }
 
     pub fn apply_block(&mut self, block: &WalletBlock) -> Result<(), WalletError> {
-        self.wallet.apply_block(block)?;
+        let spending = self.wallet.prepare_block(block)?;
+        let leadership = self.leadership_wallet.prepare_block(block)?;
+        match (spending, leadership) {
+            (Some(spending), Some(leadership)) => {
+                self.wallet.commit_block(block, spending);
+                self.leadership_wallet.commit_block(block, leadership);
+            }
+            (None, None) => {}
+            _ => return Err(WalletError::InconsistentTracking(block.id)),
+        }
         // Note reservations are released after `pending_note_expiry_blocks`
         // (see `evict_expired`), not on spent. The recovery state, the LIB's
         // wallet state, stays as it is.
@@ -568,7 +654,9 @@ impl<'u> ServiceState<'u> {
         // advancing rather than panicking, keeping `self.lib` pointing
         // at a block whose state exists. A later block application or
         // LIB update advances the LIB once the gap is filled.
-        if !self.wallet.has_processed_block(new_lib) {
+        if !self.wallet.has_processed_block(new_lib)
+            || !self.leadership_wallet.has_processed_block(new_lib)
+        {
             warn!(
                 target: wallet::SERVICE,
                 ?new_lib,
@@ -580,10 +668,14 @@ impl<'u> ServiceState<'u> {
 
         self.lib = new_lib;
         self.wallet.prune_states(new_lib);
+        self.leadership_wallet.prune_states(new_lib);
         // The notes final at the new LIB are never adopted again.
         self.wallet
             .forget_final_known_notes(new_lib)
             .expect("WalletState at LIB must exist");
+        self.leadership_wallet
+            .forget_final_known_notes(new_lib)
+            .expect("leadership state at LIB must exist");
         self.pending_notes
             .evict_expired(new_immutable_blocks_count, self.pending_note_expiry_blocks);
         self.update_state();
@@ -591,6 +683,31 @@ impl<'u> ServiceState<'u> {
 
     pub const fn wallet(&self) -> &Wallet {
         &self.wallet
+    }
+
+    pub const fn leadership_wallet(&self) -> &Wallet {
+        &self.leadership_wallet
+    }
+
+    pub fn leadership_key_ids(&self, note: &Note) -> Option<&LeadershipKeyIds> {
+        self.leadership_keys
+            .get(&(note.public_key, note.stake_public_key))
+    }
+
+    pub async fn store_openings<Tx>(
+        &mut self,
+        storage: &StorageApi<Tx>,
+        spending: &[KnownNote],
+        leadership: &[KnownNote],
+    ) -> Result<(), WalletServiceError> {
+        storage
+            .store_wallet_openings(spending, leadership)
+            .await
+            .map_err(WalletServiceError::PersistedState)?;
+        self.wallet.add_known_notes(spending.iter().copied());
+        self.leadership_wallet
+            .add_known_notes(leadership.iter().copied());
+        Ok(())
     }
 
     /// Fund `tx_builder` from the wallet's notes at `tip`, excluding notes
@@ -759,9 +876,13 @@ impl<'u> ServiceState<'u> {
             .wallet()
             .wallet_state_at(self.lib)
             .expect("WalletState at LIB must exist");
+        let leadership_state = self
+            .leadership_wallet
+            .wallet_state_at(self.lib)
+            .expect("leadership state at LIB must exist");
 
         self.updater.update(Some(RecoveryState {
-            lib_wallet_state: Some((self.lib, lib_wallet_state)),
+            lib_wallet_state: Some((self.lib, lib_wallet_state, leadership_state)),
         }));
     }
 }
@@ -786,6 +907,58 @@ mod tests {
     };
 
     const EXPIRY_BLOCKS: u64 = 4;
+
+    #[test]
+    fn failed_transition_does_not_advance_the_other_wallet() {
+        use std::sync::Arc;
+
+        use lb_cryptarchia_engine::Epoch;
+        use lb_services_utils::overwatch::RecoveryData;
+        use tokio::sync::watch;
+
+        let settings = WalletServiceSettings {
+            known_keys: HashMap::new(),
+            leadership_keys: Vec::new(),
+            voucher_master_key_id: "voucher-master".into(),
+            recovery_data: RecoveryData::default(),
+            pending_note_expiry_blocks: 10,
+            fee_margin_percent: DEFAULT_FEE_MARGIN_PERCENT,
+            era_schedule: era_schedule(),
+        };
+        let genesis = HeaderId::from([0; 32]);
+        let (sender, _receiver) = watch::channel(None);
+        let updater = StateUpdater::new(Arc::new(sender));
+        let mut state = ServiceState::from_genesis(
+            KnownNotes::new_sync(),
+            KnownNotes::new_sync(),
+            0,
+            &settings,
+            genesis,
+            &[],
+            &[],
+            &updater,
+        )
+        .unwrap();
+        let parent = WalletBlock {
+            id: HeaderId::from([1; 32]),
+            parent: genesis,
+            epoch: Epoch::new(0),
+            revealed: vec![],
+            withdrawals: vec![],
+            updates: vec![],
+        };
+        // Simulate an inconsistent input state to force one view's preparation
+        // to fail while the other can still prepare the transition.
+        state.wallet.apply_block(&parent).unwrap();
+        let child = WalletBlock {
+            id: HeaderId::from([2; 32]),
+            parent: parent.id,
+            ..parent
+        };
+        assert!(state.apply_block(&child).is_err());
+        assert!(!state.wallet.has_processed_block(child.id));
+        assert!(!state.leadership_wallet.has_processed_block(child.id));
+    }
 
     #[test]
     fn pending_note_does_not_expire_without_lib_progress() {
@@ -1291,6 +1464,7 @@ mod tests {
         let owner = key.to_public_key();
         let settings = WalletServiceSettings {
             known_keys: HashMap::from([("owner".into(), owner)]),
+            leadership_keys: Vec::new(),
             voucher_master_key_id: "voucher-master".into(),
             recovery_data: RecoveryData::default(),
             pending_note_expiry_blocks: 10,
@@ -1301,6 +1475,7 @@ mod tests {
         let (sender, _receiver) = tokio::sync::watch::channel(None);
         let updater = StateUpdater::new(Arc::new(sender));
         let mut state = ServiceState::from_genesis(
+            group_known_notes([ledger, sdp]),
             group_known_notes([ledger, sdp]),
             0,
             &settings,
@@ -1369,6 +1544,7 @@ mod tests {
         let funding_pk = key.to_public_key();
         let settings = WalletServiceSettings {
             known_keys: HashMap::from([("funding".into(), funding_pk)]),
+            leadership_keys: Vec::new(),
             voucher_master_key_id: "voucher-master".into(),
             recovery_data: RecoveryData::default(),
             pending_note_expiry_blocks: 10,
@@ -1379,6 +1555,7 @@ mod tests {
         let (sender, _receiver) = tokio::sync::watch::channel(None);
         let updater = StateUpdater::new(Arc::new(sender));
         let mut state = ServiceState::from_genesis(
+            KnownNotes::new_sync(),
             KnownNotes::new_sync(),
             0,
             &settings,
@@ -1567,6 +1744,7 @@ mod tests {
 
         let settings = WalletServiceSettings {
             known_keys: HashMap::new(),
+            leadership_keys: Vec::new(),
             voucher_master_key_id: "voucher-master".into(),
             recovery_data: RecoveryData::default(),
             pending_note_expiry_blocks: 10,
@@ -1580,6 +1758,7 @@ mod tests {
         let updater = StateUpdater::new(Arc::new(sender));
 
         let mut state = ServiceState::from_genesis(
+            KnownNotes::new_sync(),
             KnownNotes::new_sync(),
             0,
             &settings,

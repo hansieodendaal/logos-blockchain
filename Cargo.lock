@@ -5552,6 +5552,7 @@ dependencies = [
  "logos-blockchain-tx-service",
  "logos-blockchain-utils",
  "logos-blockchain-wallet",
+ "logos-blockchain-wallet-service",
  "logos-blockchain-zktransfer",
  "rand 0.8.8",
  "rand_chacha 0.3.1",

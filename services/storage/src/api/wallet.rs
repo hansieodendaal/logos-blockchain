@@ -12,11 +12,12 @@ use overwatch::DynError;
 use super::StorageApi;
 
 const OPENINGS: &[u8] = b"wallet/openings/";
+const LEADERSHIP_OPENINGS: &[u8] = b"wallet/leadership_openings/";
 const REWARD_KEY_COUNT: &[u8] = b"wallet/reward_key_count";
 
-fn opening_key(id: NoteId) -> Result<Bytes, DynError> {
-    let mut key = Vec::with_capacity(OPENINGS.len() + 32);
-    key.extend_from_slice(OPENINGS);
+fn opening_key(prefix: &[u8], id: NoteId) -> Result<Bytes, DynError> {
+    let mut key = Vec::with_capacity(prefix.len() + 32);
+    key.extend_from_slice(prefix);
     key.extend_from_slice(&id.note_set.to_bytes()?);
     key.extend_from_slice(&fr_to_bytes(&id.commitment.0));
     Ok(key.into())
@@ -25,14 +26,36 @@ fn opening_key(id: NoteId) -> Result<Bytes, DynError> {
 impl<Tx> StorageApi<Tx> {
     /// Saves every opening in one atomic write, returning the database result.
     pub async fn store_wallet_known_notes(&self, notes: &[KnownNote]) -> Result<(), DynError> {
-        if notes.is_empty() {
-            return Ok(());
-        }
-        let items = notes
+        self.store_wallet_openings(notes, &[]).await
+    }
+
+    /// Stores spending and leadership openings in one confirmed atomic batch.
+    pub async fn store_wallet_openings(
+        &self,
+        spending: &[KnownNote],
+        leadership: &[KnownNote],
+    ) -> Result<(), DynError> {
+        let items = spending
             .iter()
-            .map(|note| Ok((opening_key(note.id())?, note.to_bytes()?)))
+            .map(|note| (OPENINGS, note))
+            .chain(leadership.iter().map(|note| (LEADERSHIP_OPENINGS, note)))
+            .map(|(prefix, note)| Ok((opening_key(prefix, note.id())?, note.to_bytes()?)))
             .collect::<Result<HashMap<_, _>, DynError>>()?;
-        self.bulk_store_confirmed(items).await
+        if !items.is_empty() {
+            self.bulk_store_confirmed(items).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn load_wallet_leadership_notes(&self) -> Result<KnownNotes, DynError> {
+        let notes = self
+            .load_prefix::<KnownNote>(Bytes::from_static(LEADERSHIP_OPENINGS))
+            .await?;
+        let mut grouped = KnownNotes::new_sync();
+        for note in notes {
+            insert_known_note(&mut grouped, note);
+        }
+        Ok(grouped)
     }
 
     pub async fn load_wallet_known_notes(&self) -> Result<KnownNotes, DynError> {
@@ -126,6 +149,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spending_and_leadership_openings_survive_reopen_independently() {
+        let directory = TempDir::new().unwrap();
+        let settings = settings(&directory);
+        let (storage, worker) = connect(RocksBackend::new(settings.clone()).unwrap());
+        let spending = known_note(1);
+        let leadership = KnownNote {
+            note_set: NoteSetIndex::Sdp,
+            ..spending
+        };
+        storage
+            .store_wallet_openings(&[spending], &[leadership])
+            .await
+            .unwrap();
+        drop(storage);
+        worker.await.unwrap();
+        let (restored, worker) = connect(RocksBackend::new(settings).unwrap());
+        let spending_records = restored.load_wallet_known_notes().await.unwrap();
+        let leadership_records = restored.load_wallet_leadership_notes().await.unwrap();
+        assert_eq!(spending_records.size(), 1);
+        assert_eq!(leadership_records.size(), 1);
+        assert_eq!(
+            spending_records
+                .get(&NoteSetIndex::Ledger)
+                .unwrap()
+                .get(&spending.note.commitment()),
+            Some(&spending)
+        );
+        assert_eq!(
+            leadership_records
+                .get(&NoteSetIndex::Sdp)
+                .unwrap()
+                .get(&leadership.note.commitment()),
+            Some(&leadership)
+        );
+        drop(restored);
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_failed_atomic_save_keeps_all_new_openings_out_of_storage() {
         let directory = TempDir::new().unwrap();
         let settings = settings(&directory);
@@ -138,8 +200,12 @@ mod tests {
         let (storage, worker) = connect(read_only);
         let notes = [known_note(1), known_note(2)];
 
-        assert!(storage.store_wallet_known_notes(&notes).await.is_err());
+        assert!(storage.store_wallet_openings(&notes, &notes).await.is_err());
         assert_eq!(storage.load_wallet_known_notes().await.unwrap().size(), 0);
+        assert_eq!(
+            storage.load_wallet_leadership_notes().await.unwrap().size(),
+            0
+        );
         drop(storage);
         worker.await.unwrap();
     }
@@ -152,7 +218,7 @@ mod tests {
         storage
             .bulk_store_confirmed(HashMap::from([
                 (
-                    opening_key(note.id()).unwrap(),
+                    opening_key(OPENINGS, note.id()).unwrap(),
                     Bytes::from_static(b"invalid opening"),
                 ),
                 (

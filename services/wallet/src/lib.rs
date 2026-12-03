@@ -6,8 +6,8 @@ mod states;
 mod tests;
 
 use std::{
-    collections::{BTreeMap, HashMap},
-    fmt,
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt::{self, Debug as FmtDebug, Display as FmtDisplay},
     num::NonZero,
     pin::Pin,
     sync::{
@@ -57,10 +57,13 @@ use lb_key_management_system_service::{
     backend::{KMSBackend, preload::PreloadKMSBackend},
     keys::{
         ED25519_PUBLIC_KEY_SIZE, Ed25519Key, Ed25519PublicKey, Ed25519Signature, Key, KeyOperators,
-        PayloadEncoding, PublicKeyEncoding, SignatureEncoding, ZkKey, ZkPublicKey,
+        PK0, PayloadEncoding, PublicKeyEncoding, SignatureEncoding, ZkKey, ZkPublicKey, ZkRawKey,
         secured_key::SecuredKey,
     },
-    operators::zk::{nullifier::DeriveNullifier, voucher::UnsafeVoucherOperator},
+    operators::zk::{
+        nullifier::{DeriveLeadershipNullifier, DeriveNullifier},
+        voucher::UnsafeVoucherOperator,
+    },
 };
 use lb_ledger::LedgerState;
 use lb_log_targets::wallet;
@@ -84,7 +87,7 @@ use overwatch::{
     services::{AsServiceId, ServiceCore, ServiceData, state::StateUpdater},
 };
 use rand::{RngCore as _, rngs::OsRng};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use strum_macros::AsRefStr;
 use tokio::{
     sync::{Semaphore, SemaphorePermit, oneshot, oneshot::Sender},
@@ -433,12 +436,78 @@ pub struct TipResponse<R> {
     pub response: R,
 }
 
-// An owned note of the aged snapshot, with the key that spends it.
+/// Wallet-local KMS identifiers for the nullifier and staking roles.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LeadershipKeyIds {
+    pub nullifier: KeyId,
+    pub staking: KeyId,
+}
+
+/// Explicit wallet-local binding between a note's public keys and KMS keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadershipCredentials {
+    pub nullifier_public_key: ZkPublicKey,
+    pub staking_public_key: ZkPublicKey,
+    pub key_ids: LeadershipKeyIds,
+}
+
+async fn validate_leadership_credentials<Kms, RuntimeServiceId>(
+    credentials: &[LeadershipCredentials],
+    kms: &KmsServiceApi<Kms, RuntimeServiceId>,
+) -> Result<(), DynError>
+where
+    Kms: KmsServiceData<Backend = KmsBackend>,
+    RuntimeServiceId: AsServiceId<Kms> + FmtDebug + FmtDisplay + Sync,
+{
+    let mut pairs = HashSet::new();
+    for credential in credentials {
+        if credential.staking_public_key == ZkPublicKey::zero()
+            || credential.staking_public_key == *PK0
+        {
+            return Err(format!(
+                "Invalid staking public key for leadership credential '{}'",
+                credential.key_ids.staking
+            )
+            .into());
+        }
+        if !pairs.insert((
+            credential.nullifier_public_key,
+            credential.staking_public_key,
+        )) {
+            return Err(format!(
+                "Duplicate leadership credential mapping for '{}'",
+                credential.key_ids.nullifier
+            )
+            .into());
+        }
+        for (id, expected) in [
+            (
+                &credential.key_ids.nullifier,
+                credential.nullifier_public_key,
+            ),
+            (&credential.key_ids.staking, credential.staking_public_key),
+        ] {
+            let actual = kms.public_key(id.clone()).await.map_err(|error| {
+                format!("Unable to resolve leadership credential '{id}': {error}")
+            })?;
+            if !matches!(actual, PublicKeyEncoding::Zk(key) | PublicKeyEncoding::ZkRaw(key) if key == expected)
+            {
+                return Err(format!(
+                    "Leadership credential '{id}' has the wrong type or public key"
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+// An owned note of the aged snapshot, with its leadership credentials.
 #[derive(Debug)]
 pub struct AgedNote {
     pub note: OwnedNote,
     pub aged_path: MerklePath,
-    pub key_id: KeyId,
+    pub key_id: LeadershipKeyIds,
 }
 
 /// A transaction to sign, with what signing it takes from the wallet already
@@ -614,6 +683,7 @@ impl WalletMsg {
 #[derive(Clone, Debug)]
 pub struct WalletServiceSettings {
     pub known_keys: HashMap<KeyId, ZkPublicKey>,
+    pub leadership_keys: Vec<LeadershipCredentials>,
     pub voucher_master_key_id: KeyId,
     pub recovery_data: RecoveryData,
     /// How much LIB progress a pending note reservation survives before being
@@ -772,6 +842,7 @@ where
                 .into());
             }
         }
+        validate_leadership_credentials(&settings.leadership_keys, &kms).await?;
         if !matches!(
             kms.public_key(settings.voucher_master_key_id.clone())
                 .await?,
@@ -1315,14 +1386,13 @@ where
                 resp_tx,
             } => {
                 let response =
-                    Self::leader_aged_notes_for_epoch(tip, epoch, state.wallet(), cryptarchia)
-                        .await;
+                    Self::leader_aged_notes_for_epoch(tip, epoch, state, cryptarchia).await;
                 if resp_tx.send(response).is_err() {
                     debug!(target: LOG_TARGET, "Failed to respond to GetLeaderAgedNotes");
                 }
             }
             WalletMsg::GetLeaderAgedNotesInfo { tip, resp_tx } => {
-                let response = Self::leader_aged_notes_at(tip, state.wallet(), cryptarchia)
+                let response = Self::leader_aged_notes_at(tip, state, cryptarchia)
                     .await
                     .map(|TipResponse { tip, response }| TipResponse {
                         tip,
@@ -1915,10 +1985,10 @@ where
     /// needed to build a leadership proof for them.
     async fn leader_aged_notes_at(
         tip: Option<HeaderId>,
-        wallet: &Wallet,
+        state: &ServiceState<'_>,
         cryptarchia: &CryptarchiaServiceApi<Cryptarchia>,
     ) -> Result<TipResponse<Vec<AgedNote>>, WalletServiceError> {
-        Self::leader_notes_with(tip, wallet, cryptarchia, WalletState::aged_notes).await
+        Self::leader_notes_with(tip, state, cryptarchia, WalletState::aged_notes).await
     }
 
     // The leader's eligible notes for a slot of `epoch`, which can be past the
@@ -1926,31 +1996,37 @@ where
     async fn leader_aged_notes_for_epoch(
         tip: Option<HeaderId>,
         epoch: Epoch,
-        wallet: &Wallet,
+        state: &ServiceState<'_>,
         cryptarchia: &CryptarchiaServiceApi<Cryptarchia>,
     ) -> Result<TipResponse<Vec<AgedNote>>, WalletServiceError> {
-        Self::leader_notes_with(tip, wallet, cryptarchia, |state| state.aged_notes_at(epoch)).await
+        Self::leader_notes_with(tip, state, cryptarchia, |state| state.aged_notes_at(epoch)).await
     }
 
     async fn leader_notes_with(
         tip: Option<HeaderId>,
-        wallet: &Wallet,
+        state: &ServiceState<'_>,
         cryptarchia: &CryptarchiaServiceApi<Cryptarchia>,
         aged_notes: impl FnOnce(&WalletState) -> Result<Vec<(OwnedNote, MerklePath)>, WalletError>,
     ) -> Result<TipResponse<Vec<AgedNote>>, WalletServiceError> {
         let tip = Self::msg_tip_or_latest(tip, cryptarchia).await?;
 
-        let wallet_state = wallet.wallet_state_at(tip).map_err(|err| {
-            error!(target: LOG_TARGET, err = ?err, "Failed to fetch wallet state");
-            WalletServiceError::FailedToFetchWalletStateForBlock(tip)
-        })?;
+        let wallet_state = state
+            .leadership_wallet()
+            .wallet_state_at(tip)
+            .map_err(|err| {
+                error!(target: LOG_TARGET, err = ?err, "Failed to fetch wallet state");
+                WalletServiceError::FailedToFetchWalletStateForBlock(tip)
+            })?;
 
         let eligible_notes = aged_notes(&wallet_state)?
             .into_iter()
             .filter_map(|(note, aged_path)| {
-                wallet
-                    .known_keys()
-                    .get(&note.note.public_key)
+                state
+                    .leadership_key_ids(&note.note)
+                    .filter(|_| {
+                        note.note.stake_public_key != ZkPublicKey::zero()
+                            && note.note.stake_public_key != *PK0
+                    })
                     .map(|key_id| AgedNote {
                         note,
                         aged_path,
@@ -2019,6 +2095,45 @@ where
         })
     }
 
+    async fn leadership_note(
+        kms: &KmsServiceApi<Kms, RuntimeServiceId>,
+        key_id: KeyId,
+        note: Note,
+        note_set: NoteSetIndex,
+    ) -> Result<KnownNote, WalletServiceError> {
+        let key = kms
+            .public_key(key_id.clone())
+            .await
+            .map_err(WalletServiceError::KmsApi)?;
+        let (output_tx, output_rx) = oneshot::channel();
+        let operator = match key {
+            PublicKeyEncoding::Zk(pk) if pk == note.public_key => KeyOperators::Zk(Box::new(
+                DeriveLeadershipNullifier::<ZkKey>::new(note, output_tx),
+            )),
+            PublicKeyEncoding::ZkRaw(pk) if pk == note.public_key => KeyOperators::ZkRaw(Box::new(
+                DeriveLeadershipNullifier::<ZkRawKey>::new(note, output_tx),
+            )),
+            _ => {
+                return Err(WalletServiceError::KmsApi(
+                    "Leadership nullifier credential does not match the note".into(),
+                ));
+            }
+        };
+        Box::pin(kms.execute(key_id, operator))
+            .await
+            .map_err(|error| WalletServiceError::KmsApi(Box::new(error)))?;
+        let nullifier = output_rx.await.map_err(|_| {
+            WalletServiceError::KmsApi(
+                "KMS API did not respond with the leadership nullifier".into(),
+            )
+        })?;
+        Ok(KnownNote {
+            note,
+            note_set,
+            nullifier,
+        })
+    }
+
     // The note with the nullifier the key of the wallet it is under derives.
     async fn held_note(
         note: Note,
@@ -2042,8 +2157,24 @@ where
         storage: &StorageApi<Tx>,
         kms: &KmsServiceApi<Kms, RuntimeServiceId>,
     ) -> Result<KnownNote, WalletServiceError> {
-        let known_note = Self::held_note(note, note_set, state, kms).await?;
-        state.store_known_notes(storage, &[known_note]).await?;
+        let spending = if state.wallet().known_keys().contains_key(&note.public_key) {
+            Some(Self::held_note(note, note_set, state, kms).await?)
+        } else {
+            None
+        };
+        let leadership = match state.leadership_key_ids(&note) {
+            Some(_) if spending.is_some() => spending,
+            Some(ids) => {
+                Some(Self::leadership_note(kms, ids.nullifier.clone(), note, note_set).await?)
+            }
+            None => None,
+        };
+        let known_note = spending
+            .or(leadership)
+            .ok_or(WalletServiceError::UnknownKey(note.public_key))?;
+        state
+            .store_openings(storage, spending.as_slice(), leadership.as_slice())
+            .await?;
         Ok(known_note)
     }
 
@@ -2060,12 +2191,28 @@ where
         let (step, opening, witness, note_set) = channel::build_step(tip, request, state)?;
 
         let mut known_notes = Vec::new();
+        let mut leadership_notes = Vec::new();
         for note in &opening.outputs {
-            if let Some(key_id) = state.wallet().known_keys().get(&note.public_key).cloned() {
-                known_notes.push(Self::known_note(kms, key_id, *note, note_set).await?);
+            let spending = match state.wallet().known_keys().get(&note.public_key).cloned() {
+                Some(key_id) => Some(Self::known_note(kms, key_id, *note, note_set).await?),
+                None => None,
+            };
+            if let Some(opening) = spending {
+                known_notes.push(opening);
+            }
+            if let Some(ids) = state.leadership_key_ids(note) {
+                let opening = match spending {
+                    Some(opening) => opening,
+                    None => {
+                        Self::leadership_note(kms, ids.nullifier.clone(), *note, note_set).await?
+                    }
+                };
+                leadership_notes.push(opening);
             }
         }
-        state.store_known_notes(storage, &known_notes).await?;
+        state
+            .store_openings(storage, &known_notes, &leadership_notes)
+            .await?;
 
         Ok((step, opening.outputs, witness, note_set))
     }
@@ -2241,19 +2388,23 @@ where
         for revealed in &block.revealed {
             let note_set = revealed.note_set();
             let note = revealed.note();
-            let Some(key_id) = state.wallet().known_keys().get(&note.public_key).cloned() else {
+            let spending = state.wallet().known_keys().contains_key(&note.public_key);
+            let leadership = state.leadership_key_ids(note).is_some();
+            if !spending && !leadership {
                 continue;
+            }
+            let contains = |wallet: &Wallet| {
+                wallet
+                    .known_notes()
+                    .get(&note_set)
+                    .is_some_and(|notes| notes.contains_key(&note.commitment()))
             };
-            if state
-                .wallet()
-                .known_notes()
-                .get(&note_set)
-                .is_some_and(|notes| notes.contains_key(&note.commitment()))
+            if (!spending || contains(state.wallet()))
+                && (!leadership || contains(state.leadership_wallet()))
             {
                 continue;
             }
-            let known_note = Self::known_note(kms, key_id, *note, note_set).await?;
-            state.store_known_notes(storage, &[known_note]).await?;
+            Self::import_note(*note, note_set, state, storage, kms).await?;
         }
         Ok(())
     }
@@ -2272,22 +2423,59 @@ where
             .load_wallet_known_notes()
             .await
             .map_err(WalletServiceError::PersistedState)?;
+        let mut leadership_notes = storage
+            .load_wallet_leadership_notes()
+            .await
+            .map_err(WalletServiceError::PersistedState)?;
+        // Existing spending openings can also be pending leadership openings.
+        // This registers their already known nullifiers without querying
+        // history.
+        let shared = known_notes
+            .values()
+            .flat_map(|notes| notes.values())
+            .filter(|opening| {
+                !leadership_notes
+                    .get(&opening.note_set)
+                    .is_some_and(|notes| notes.contains_key(&opening.note.commitment()))
+            })
+            .filter(|opening| {
+                settings.leadership_keys.iter().any(|credential| {
+                    credential.nullifier_public_key == opening.note.public_key
+                        && credential.staking_public_key == opening.note.stake_public_key
+                }) || (opening.note.public_key == opening.note.stake_public_key
+                    && settings
+                        .known_keys
+                        .values()
+                        .any(|pk| *pk == opening.note.public_key))
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        storage
+            .store_wallet_openings(&[], &shared)
+            .await
+            .map_err(WalletServiceError::PersistedState)?;
+        for opening in shared {
+            insert_known_note(&mut leadership_notes, opening);
+        }
         let reward_key_count = storage
             .load_wallet_reward_key_count()
             .await
             .map_err(WalletServiceError::PersistedState)?;
         let mut state = match initial_state.take_lib_wallet_state() {
-            Some((lib, wallet_state)) => ServiceState::from_lib_wallet_state(
+            Some((lib, wallet_state, leadership_state)) => ServiceState::from_lib_wallet_state(
                 known_notes,
+                leadership_notes,
                 reward_key_count,
                 lib,
                 wallet_state,
+                leadership_state,
                 settings,
                 updater,
-            ),
+            )?,
             None => {
                 Self::genesis_state(
                     known_notes,
+                    leadership_notes,
                     reward_key_count,
                     settings,
                     updater,
@@ -2314,8 +2502,13 @@ where
 
     // A fresh wallet starts at the genesis block, knowing the genesis notes
     // of its keys.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "initializes both wallet views from the chain and storage"
+    )]
     async fn genesis_state<'u>(
         mut known_notes: KnownNotes,
+        mut leadership_notes: KnownNotes,
         reward_key_count: u64,
         settings: &WalletServiceSettings,
         updater: &'u StateUpdater<Option<RecoveryState>>,
@@ -2337,6 +2530,7 @@ where
             .map(|(key_id, pk)| (*pk, key_id))
             .collect::<HashMap<_, _>>();
         let mut genesis_known_notes = Vec::new();
+        let mut genesis_leadership_notes = Vec::new();
         for (note_set, note) in notes
             .iter()
             .map(|note| (NoteSetIndex::Ledger, note))
@@ -2346,17 +2540,43 @@ where
                 genesis_known_notes
                     .push(Self::known_note(kms, (*key_id).clone(), *note, note_set).await?);
             }
+            let explicit = settings.leadership_keys.iter().find(|credential| {
+                credential.nullifier_public_key == note.public_key
+                    && credential.staking_public_key == note.stake_public_key
+            });
+            let key_id = explicit
+                .map(|credential| &credential.key_ids.nullifier)
+                .or_else(|| {
+                    (note.public_key == note.stake_public_key)
+                        .then(|| key_ids.get(&note.public_key).copied())
+                        .flatten()
+                });
+            if let Some(key_id) = key_id {
+                let shared = genesis_known_notes
+                    .last()
+                    .filter(|opening| opening.note == *note && opening.note_set == note_set)
+                    .copied();
+                let opening = match shared {
+                    Some(opening) => opening,
+                    None => Self::leadership_note(kms, key_id.clone(), *note, note_set).await?,
+                };
+                genesis_leadership_notes.push(opening);
+            }
         }
 
         storage
-            .store_wallet_known_notes(&genesis_known_notes)
+            .store_wallet_openings(&genesis_known_notes, &genesis_leadership_notes)
             .await
             .map_err(WalletServiceError::PersistedState)?;
         for note in genesis_known_notes {
             insert_known_note(&mut known_notes, note);
         }
+        for note in genesis_leadership_notes {
+            insert_known_note(&mut leadership_notes, note);
+        }
         Ok(ServiceState::from_genesis(
             known_notes,
+            leadership_notes,
             reward_key_count,
             settings,
             genesis.header().id(),
