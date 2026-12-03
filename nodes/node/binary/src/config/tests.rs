@@ -5,7 +5,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use lb_key_management_system_service::keys::ZkPublicKey;
+use lb_key_management_system_service::keys::{Key, ZkKey, ZkPublicKey};
 use lb_services_utils::overwatch::RecoveryData;
 use lb_tracing::logging::local::TextKind;
 use lb_utils::yaml::{OnUnknownKeys, deserialize_from_value, deserialize_value_at_path};
@@ -20,7 +20,7 @@ use crate::{
             ServiceConfig as BlendServiceConfig,
             serde::{Config as BlendConfig, RequiredValues as BlendRequiredValues},
         },
-        check_leader_funding_key, check_pow_claim_targets,
+        check_leader_funding_key, check_pow_claim_targets, check_wallet_spending_keys,
         cryptarchia::serde::{
             Config as CryptarchiaConfig, RequiredValues as CryptarchiaRequiredValues,
         },
@@ -171,6 +171,59 @@ fn minimal_user_config() -> UserConfig {
 }
 
 #[test]
+fn wallet_spending_keys_require_matching_spending_credentials() {
+    let mut config = minimal_user_config();
+    let key = ZkKey::new(7u64.into());
+    config.kms.backend.keys.insert(
+        config.wallet.voucher_master_key_id.clone(),
+        Key::Zk(key.clone()),
+    );
+    let pk = key.to_public_key();
+    config.wallet.known_keys.clear();
+    config.wallet.known_keys.insert("explicit".into(), pk);
+    assert!(check_wallet_spending_keys(&config).is_err());
+    config
+        .kms
+        .backend
+        .keys
+        .insert("explicit".into(), Key::ZkRaw(key.raw_key()));
+    assert!(check_wallet_spending_keys(&config).is_err());
+    config
+        .kms
+        .backend
+        .keys
+        .insert("explicit".into(), Key::Zk(ZkKey::new(8u64.into())));
+    assert!(check_wallet_spending_keys(&config).is_err());
+    config
+        .kms
+        .backend
+        .keys
+        .insert("explicit".into(), Key::Zk(key));
+    assert!(check_wallet_spending_keys(&config).is_ok());
+}
+
+#[test]
+fn keystore_keeps_matching_raw_and_spending_credentials_separate() {
+    let mut keystore = Keystore::default();
+    let key = ZkKey::new(7u64.into());
+    keystore.set("spending", Key::Zk(key.clone()));
+    keystore.set("raw", Key::ZkRaw(key.raw_key()));
+    let (spending_id, _) = keystore.get("spending").unwrap();
+    let (raw_id, _) = keystore.get("raw").unwrap();
+    assert_eq!(raw_id, format!("zk-raw:{spending_id}"));
+    assert!(keystore.get_zk("raw").is_err());
+    let config = keystore.config_values().unwrap();
+    let user: UserConfig = deserialize_from_value(config, OnUnknownKeys::Fail).unwrap();
+    assert!(user.kms.backend.keys.contains_key(&spending_id));
+    assert!(user.kms.backend.keys.contains_key(&raw_id));
+    assert!(user.wallet.known_keys.contains_key(&spending_id));
+    assert!(!user.wallet.known_keys.contains_key(&raw_id));
+    let encoded = serde_yaml::to_string(&keystore).unwrap();
+    let restored: Keystore = serde_yaml::from_str(&encoded).unwrap();
+    assert!(restored.get("raw").is_some());
+}
+
+#[test]
 fn a_leader_funding_key_the_wallet_does_not_track_is_refused() {
     let mut config = minimal_user_config();
     assert!(check_leader_funding_key(&config).is_ok());
@@ -215,7 +268,23 @@ fn build_run_config_from_env_applies_environment_overrides() {
     // SAFETY: see above.
     unsafe { std::env::set_var("LOG_LEVEL", "debug") };
 
-    let run_config = build_run_config_from_env(minimal_user_config());
+    let mut config = minimal_user_config();
+    let key = ZkKey::new(7u64.into());
+    config.kms.backend.keys.insert(
+        config.wallet.voucher_master_key_id.clone(),
+        Key::Zk(key.clone()),
+    );
+    config.cryptarchia.set_funding_pk(key.to_public_key());
+    config
+        .wallet
+        .known_keys
+        .insert("funding_key_id".into(), key.to_public_key());
+    config
+        .kms
+        .backend
+        .keys
+        .insert("funding_key_id".into(), Key::Zk(key));
+    let run_config = build_run_config_from_env(config);
 
     // Clean up before asserting so a failing assertion can't leak env state.
     // SAFETY: see above.

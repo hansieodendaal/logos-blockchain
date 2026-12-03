@@ -709,6 +709,16 @@ fn build_run_config(config: Config, deployment_settings: &DeploymentSettings) ->
     let mut tracing = config.tracing_config.tracing_settings;
     tracing.level = Level::INFO;
 
+    let additional_wallet_keys = config
+        .kms_config
+        .backend
+        .keys
+        .iter()
+        .filter_map(|(id, key)| match key {
+            Key::Zk(sk) => Some((id.clone(), sk.as_public_key())),
+            Key::Ed25519(_) | Key::ZkRaw(_) => None,
+        });
+
     let user_config = UserConfig {
         network: config.network_config,
         blend: config.blend_config.0,
@@ -753,20 +763,7 @@ fn build_run_config(config: Config, deployment_settings: &DeploymentSettings) ->
                     sk.as_public_key(),
                 )
             }))
-            .chain(
-                config
-                    .kms_config
-                    .backend
-                    .keys
-                    .values()
-                    .filter_map(|key| match key {
-                        Key::Zk(sk) => Some((
-                            key_id_for_preload_backend(&Key::Zk(sk.clone())),
-                            sk.as_public_key(),
-                        )),
-                        Key::Ed25519(_) => None,
-                    }),
-            )
+            .chain(additional_wallet_keys)
             .collect();
 
             wallet::serde::Config {
@@ -946,6 +943,32 @@ mod tests {
             assert_eq!(nodes[0].config.binary_profile, profile);
         }
         assert_eq!(env::var_os("NODE_BINARY_PROFILE"), original_profile);
+    }
+
+    #[test]
+    fn provisioning_excludes_raw_credentials_from_wallet_spending_keys() {
+        let topology = DeploymentBuilder::new(TopologyConfig::with_node_numbers(1))
+            .build()
+            .unwrap();
+        let mut config = topology.nodes()[0].general.clone();
+        let spending = config.consensus_config.known_key.clone();
+        let raw = Key::ZkRaw(spending.raw_key());
+        let raw_id = key_id_for_preload_backend(&raw);
+        config.kms_config.backend.keys.insert(raw_id.clone(), raw);
+        config
+            .kms_config
+            .backend
+            .keys
+            .insert("explicit-spending".into(), Key::Zk(spending.clone()));
+        let genesis = topology.config().genesis_block.as_ref().unwrap();
+        let settings = deployment_settings_for_topology(genesis, topology.config());
+        let result = build_run_config(config, &settings);
+        assert!(result.user.kms.backend.keys.contains_key(&raw_id));
+        assert!(!result.user.wallet.known_keys.contains_key(&raw_id));
+        assert_eq!(
+            result.user.wallet.known_keys.get("explicit-spending"),
+            Some(&spending.to_public_key())
+        );
     }
 
     #[test]

@@ -57,7 +57,8 @@ use lb_key_management_system_service::{
     backend::{KMSBackend, preload::PreloadKMSBackend},
     keys::{
         ED25519_PUBLIC_KEY_SIZE, Ed25519Key, Ed25519PublicKey, Ed25519Signature, Key, KeyOperators,
-        PayloadEncoding, SignatureEncoding, ZkKey, ZkPublicKey, secured_key::SecuredKey,
+        PayloadEncoding, PublicKeyEncoding, SignatureEncoding, ZkKey, ZkPublicKey,
+        secured_key::SecuredKey,
     },
     operators::zk::{nullifier::DeriveNullifier, voucher::UnsafeVoucherOperator},
 };
@@ -719,6 +720,10 @@ where
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Wallet startup and the service loop share their initialized state"
+    )]
     async fn run(mut self) -> Result<(), DynError> {
         let Self {
             mut service_resources_handle,
@@ -757,6 +762,23 @@ where
                 .relay::<Kms>()
                 .await?,
         );
+
+        for (key_id, expected) in &settings.known_keys {
+            let actual = kms.public_key(key_id.clone()).await?;
+            if !matches!(actual, PublicKeyEncoding::Zk(key) if key == *expected) {
+                return Err(format!(
+                    "Wallet spending credential '{key_id}' has the wrong type or public key"
+                )
+                .into());
+            }
+        }
+        if !matches!(
+            kms.public_key(settings.voucher_master_key_id.clone())
+                .await?,
+            PublicKeyEncoding::Zk(_)
+        ) {
+            return Err("Wallet voucher master key must be a spending ZK credential".into());
+        }
 
         // Query chain service for current state using the API
         let ChainServiceInfo {
@@ -1957,11 +1979,15 @@ where
         // Pinned to keep the futures off the stack: a KMS message can carry a
         // ZkTransfer witness.
         if let Err(error) = Box::pin(kms.register(key_id.clone(), Key::Zk(key))).await {
-            // The KMS refuses a key id it already holds: the key of this
-            // index, registered before.
-            Box::pin(kms.public_key(key_id.clone()))
+            // Reuse only the matching spending credential.
+            let existing = Box::pin(kms.public_key(key_id.clone()))
                 .await
                 .map_err(|_| WalletServiceError::KmsApi(error))?;
+            if !matches!(existing, PublicKeyEncoding::Zk(existing_pk) if existing_pk == pk) {
+                return Err(WalletServiceError::KmsApi(
+                    "Existing reward key is not the matching spending credential".into(),
+                ));
+            }
         }
         state.add_known_key(pk, key_id);
         Ok(pk)

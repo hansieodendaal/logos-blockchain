@@ -93,12 +93,9 @@ fn create_wallet_config(
             sk.as_public_key(),
         )
     }))
-    .chain(kms_keys.values().filter_map(|key| match key {
-        Key::Zk(sk) => Some((
-            key_id_for_preload_backend(&Key::Zk(sk.clone())),
-            sk.as_public_key(),
-        )),
-        Key::Ed25519(_) => None,
+    .chain(kms_keys.iter().filter_map(|(id, key)| match key {
+        Key::Zk(sk) => Some((id.clone(), sk.as_public_key())),
+        Key::Ed25519(_) | Key::ZkRaw(_) => None,
     }))
     .collect();
 
@@ -107,4 +104,55 @@ fn create_wallet_config(
     });
     config.known_keys = known_keys;
     config
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use lb_core::mantle::GenesisTime;
+    use lb_key_management_system_service::keys::ZkKey;
+
+    use super::*;
+    use crate::{create_general_configs_from_ids, kms::create_kms_configs, network::NetworkParams};
+
+    #[test]
+    fn generated_wallet_excludes_raw_credentials_and_preserves_explicit_ids() {
+        let (mut configs, _) = create_general_configs_from_ids(
+            &[[1; 32]],
+            &[3400],
+            1,
+            &NetworkParams::default(),
+            Duration::from_secs(1),
+            None,
+            GenesisTime::new(1000),
+        );
+        let mut config = configs.remove(0);
+        let spending = ZkKey::new(123u64.into());
+        let raw = spending.raw_key();
+        let spending_key = Key::Zk(spending.clone());
+        let raw_key = Key::ZkRaw(raw);
+        let spending_id = key_id_for_preload_backend(&spending_key);
+        let raw_id = key_id_for_preload_backend(&raw_key);
+        assert_eq!(raw_id, format!("zk-raw:{spending_id}"));
+        config.kms_config = create_kms_configs(
+            &[config.blend_config.clone()],
+            &[config.consensus_config.clone()],
+            Some(&[spending_key.clone(), raw_key.clone()]),
+        )
+        .remove(0);
+        config
+            .kms_config
+            .backend
+            .keys
+            .insert("explicit-spending".into(), spending_key.clone());
+        let user = create_node_user_config(config);
+        assert_eq!(user.kms.backend.keys.get(&spending_id), Some(&spending_key));
+        assert_eq!(user.kms.backend.keys.get(&raw_id), Some(&raw_key));
+        assert_eq!(
+            user.wallet.known_keys.get("explicit-spending"),
+            Some(&spending.to_public_key())
+        );
+        assert!(!user.wallet.known_keys.contains_key(&raw_id));
+    }
 }

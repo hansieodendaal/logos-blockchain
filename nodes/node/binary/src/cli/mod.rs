@@ -20,8 +20,9 @@ use crate::{
         ApiArgs, BlendArgs, CryptarchiaArgs, DeploymentArgs, DeploymentSettings, LogArgs,
         NetworkArgs, RunConfig, SdpArgs, StateArgs, UserConfig, api::serde::AxumBackendSettings,
         apply_default_log_filter, blend::serde::core::BackendConfig as BlendCoreConfig,
-        check_leader_funding_key, check_pow_claim_targets, network::serde::SwarmConfig, update_api,
-        update_blend, update_cryptarchia, update_network, update_sdp, update_state, update_tracing,
+        check_leader_funding_key, check_pow_claim_targets, check_wallet_spending_keys,
+        network::serde::SwarmConfig, update_api, update_blend, update_cryptarchia, update_network,
+        update_sdp, update_state, update_tracing,
     },
 };
 
@@ -282,6 +283,7 @@ pub struct GetPeerIdArgs {
 /// `RunConfig` ready to start the node.
 pub fn build_run_config(user_config: UserConfig, args: CliArgs) -> Result<RunConfig> {
     let run_config = apply_cli_args(user_config, args)?;
+    check_wallet_spending_keys(&run_config.user)?;
     check_leader_funding_key(&run_config.user)?;
     check_pow_claim_targets(&run_config.user)?;
     Ok(run_config)

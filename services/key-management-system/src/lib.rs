@@ -271,6 +271,7 @@ mod tests {
     use bytes::Bytes;
     use lb_key_management_system_keys::keys::{
         Ed25519Key, Key, KeyOperators, PayloadEncoding, PublicKeyEncoding, SignatureEncoding,
+        ZkKey, ZkPublicKey, ZkRawKey, errors::KeyError, secured_key::SecureKeyOperator,
     };
     use rand::rngs::OsRng;
 
@@ -340,6 +341,98 @@ mod tests {
     }
 
     type Service = KMSService<StalledSigningBackend, ()>;
+
+    #[derive(Debug)]
+    struct RawPublicKeyOperator(oneshot::Sender<ZkPublicKey>);
+
+    #[derive(Debug)]
+    struct SpendingOperatorWithPrivateData(&'static str);
+
+    #[async_trait::async_trait]
+    impl SecureKeyOperator for SpendingOperatorWithPrivateData {
+        type Key = ZkKey;
+        type Error = KeyError;
+
+        async fn execute(self: Box<Self>, _key: &Self::Key) -> Result<(), Self::Error> {
+            assert_eq!(self.0, "private-operator-payload");
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SecureKeyOperator for RawPublicKeyOperator {
+        type Key = ZkRawKey;
+        type Error = KeyError;
+
+        async fn execute(self: Box<Self>, key: &Self::Key) -> Result<(), Self::Error> {
+            let _ = self.0.send(key.to_public_key());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn service_dispatches_individual_raw_credentials() {
+        type RawService = KMSService<PreloadKMSBackend, ()>;
+        let spending = ZkKey::new(7u64.into());
+        let raw = spending.raw_key();
+        let mut backend = Arc::new(PreloadKMSBackend::new(PreloadKMSBackendSettings {
+            keys: HashMap::from([("raw".into(), Key::ZkRaw(raw.clone()))]),
+        }));
+        let (output_tx, output_rx) = oneshot::channel();
+        let (reply_channel, reply) = oneshot::channel();
+        RawService::handle_kms_message(
+            KMSMessage::Execute {
+                key_id: "raw".into(),
+                operator: KeyOperators::ZkRaw(Box::new(RawPublicKeyOperator(output_tx))),
+                reply_channel,
+            },
+            &mut backend,
+        )
+        .await;
+        assert!(reply.await.unwrap().is_ok());
+        assert_eq!(output_rx.await.unwrap(), spending.to_public_key());
+        let (output_tx, _output_rx) = oneshot::channel();
+        let (reply_channel, reply) = oneshot::channel();
+        RawService::handle_kms_message(
+            KMSMessage::Execute {
+                key_id: "missing".into(),
+                operator: KeyOperators::ZkRaw(Box::new(RawPublicKeyOperator(output_tx))),
+                reply_channel,
+            },
+            &mut backend,
+        )
+        .await;
+        assert!(reply.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn service_reports_incompatible_variants_without_private_data() {
+        type RawService = KMSService<PreloadKMSBackend, ()>;
+        let key = Key::ZkRaw(ZkRawKey::new(987_654_321u64.into()));
+        let key_debug = format!("{key:?}");
+        let mut backend = Arc::new(PreloadKMSBackend::new(PreloadKMSBackendSettings {
+            keys: HashMap::from([("raw".into(), key)]),
+        }));
+        let (reply_channel, reply) = oneshot::channel();
+        RawService::handle_kms_message(
+            KMSMessage::Execute {
+                key_id: "raw".into(),
+                operator: KeyOperators::Zk(Box::new(SpendingOperatorWithPrivateData(
+                    "private-operator-payload",
+                ))),
+                reply_channel,
+            },
+            &mut backend,
+        )
+        .await;
+        let error = reply.await.unwrap().unwrap_err();
+        let diagnostic = format!("{error:?}");
+        assert!(!diagnostic.contains("private-operator-payload"));
+        assert!(!diagnostic.contains(&key_debug));
+        assert!(
+            matches!(error, PreloadBackendError::KeyError(KeyError::UnsupportedKeyOperator { operator, key }) if operator == "Zk" && key == "ZkRaw")
+        );
+    }
 
     #[tokio::test]
     async fn a_signature_in_flight_leaves_the_service_free() {
