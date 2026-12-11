@@ -112,10 +112,21 @@ fn queued_failure<'a>(
         return Err("downloader initiation did not precede queue insertion");
     }
     if orphan {
+        // Publication resumes for the convergence checks after the original
+        // orphan is applied. Check exclusive orphan work through that
+        // application, or through the entire observed journal if it is missing.
+        let applied = unique(events, |event| {
+            event.node == requester
+                && local_before(queued, event)
+                && matches!(&event.record.event, Observation::OrphanDownloadBlockApplied { block_id } if *block_id == request.target)
+        }).ok();
+        let during_recovery = |event: &RuntimeObservation| {
+            event.node == requester && applied.is_none_or(|applied| !local_before(applied, event))
+        };
         if events
             .iter()
             .filter(|event| {
-                event.node == requester
+                during_recovery(event)
                     && matches!(
                         event.record.event,
                         Observation::OrphanProposalMissingParent { .. }
@@ -126,7 +137,7 @@ fn queued_failure<'a>(
         {
             return Err("runtime orphan proposals are missing or ambiguous");
         }
-        if events.iter().any(|event| event.node == requester && matches!(&event.record.event, Observation::OrphanDownloadRequestStarted { orphan_id, .. } if *orphan_id != request.target)) {
+        if events.iter().any(|event| during_recovery(event) && matches!(&event.record.event, Observation::OrphanDownloadRequestStarted { orphan_id, .. } if *orphan_id != request.target)) {
             return Err("an unrelated runtime orphan download was observed");
         }
         let initial_ibd = unique(events, |event| {
@@ -1173,6 +1184,92 @@ mod tests {
             ),
         ];
         (events, provider.to_string(), requester.to_string())
+    }
+
+    #[test]
+    fn queued_orphan_verifier_checks_exclusivity_until_the_original_is_applied() {
+        let (mut events, provider, requester) = fixture();
+        let Observation::QueuedRequestCandidate { request, .. } = &events[1].record.event else {
+            unreachable!()
+        };
+        let original = request.clone();
+        let parent = HeaderId::from([4; 32]);
+        let started = Observation::OrphanDownloadRequestStarted {
+            orphan_id: original.target,
+            missing_parent: Some(parent),
+            requester_tip: original.requester_tip,
+            latest_immutable: original.latest_immutable,
+            known_block: None,
+        };
+        events[0].record.event = started.clone();
+        events[6].record.event = Observation::OrphanRequestStartFailed {
+            orphan_id: original.target,
+            missing_parent: Some(parent),
+            error: "closed".into(),
+        };
+        events[7].record.event = started;
+        events[10].record.event = Observation::OrphanDownloadCompleted {
+            orphan_id: original.target,
+            blocks_received: 1,
+        };
+        for event in events.iter_mut().filter(|event| event.node == "requester") {
+            event.record.sequence += 2;
+        }
+        events.push(event("requester", 1, Observation::IbdCompleted));
+        events.push(event(
+            "requester",
+            2,
+            Observation::OrphanProposalMissingParent {
+                orphan_id: original.target,
+                missing_parent: parent,
+                requester_tip: original.requester_tip,
+                latest_immutable: original.latest_immutable,
+            },
+        ));
+        events.push(event(
+            "requester",
+            15,
+            Observation::OrphanDownloaderIdle {
+                orphan_id: original.target,
+                pending_orphans: 0,
+            },
+        ));
+        events.push(event(
+            "requester",
+            16,
+            Observation::OrphanDownloadBlockApplied {
+                block_id: original.target,
+            },
+        ));
+        let later_proposal = event(
+            "requester",
+            17,
+            Observation::OrphanProposalMissingParent {
+                orphan_id: HeaderId::from([5; 32]),
+                missing_parent: original.target,
+                requester_tip: original.target,
+                latest_immutable: original.latest_immutable,
+            },
+        );
+        events.push(later_proposal);
+        assert!(
+            queued_replacement(
+                &events,
+                "provider",
+                "requester",
+                &provider,
+                &requester,
+                "f0",
+                "f1",
+                true
+            )
+            .is_ok()
+        );
+        events.last_mut().unwrap().record.sequence = 14;
+        assert_eq!(
+            queued_failure(&events, "requester", "f0", true).unwrap_err(),
+            "runtime orphan proposals are missing or ambiguous"
+        );
     }
 
     #[test]

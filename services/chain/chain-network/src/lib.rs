@@ -495,7 +495,10 @@ where
                                 orphan_downloader.insert_rejected_block(header_id);
                                 continue;
                             }
-                            Err(DoNotProcessBlock::AlreadyApplied) => continue,
+                            Err(DoNotProcessBlock::AlreadyApplied) => {
+                                orphan_downloader.mark_last_block_applied();
+                                continue;
+                            }
                         }
 
                         Self::log_received_block(block.transactions_iter().len());
@@ -510,6 +513,7 @@ where
                                         },
                                     );
                                 }
+                                orphan_downloader.mark_last_block_applied();
                                 trace!(target: LOG_TARGET, {
                                     counter.consensus_processed_blocks = 1
                                 }, "Processed consensus block");
@@ -528,7 +532,6 @@ where
                         if tick.era > current_era {
                             current_era = tick.era;
                             network_adapter.rotate_era(current_era).await;
-                            orphan_downloader.as_mut().get_mut().rotate_era(current_era).await;
                             relays.mempool_adapter_mut().rotate_era(current_era).await;
                         }
 
@@ -565,7 +568,6 @@ where
 
                     Some(transition_end) = era_transition_ends.next() => {
                         network_adapter.complete_era_transition(transition_end.era()).await;
-                        orphan_downloader.as_mut().get_mut().complete_era_transition(transition_end.era()).await;
                         relays.mempool_adapter_mut().complete_era_transition(transition_end.era()).await;
                     }
 
